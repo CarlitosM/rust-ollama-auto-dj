@@ -1,0 +1,13 @@
+[package]
+name = "rust-ollama-auto-dj"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+lofty = "0.25"
+ollama-rs = { version = "0.3.7", default-features = false, features = ["rustls"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+symphonia = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
