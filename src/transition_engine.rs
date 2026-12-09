@@ -216,6 +216,7 @@ pub struct MixRecipe {
     pub blend_bars: u8,
     pub duration_secs: f64,
     pub reference_bpm: f32,
+    pub bar_duration_secs: f64,
     pub tempo_matched: bool,
     pub incoming_tempo_ratio: f32,
     pub fade: FadeSpec,
@@ -285,7 +286,14 @@ pub fn build_mix_recipe_with_options(
         out_vocal,
         in_vocal,
     );
-    let effects = select_effects(packet, decision, timing.reference_bpm, out_vocal, in_vocal, blend_bars);
+    let effects = select_effects(
+        packet,
+        decision,
+        timing.reference_bpm,
+        out_vocal,
+        in_vocal,
+        blend_bars,
+    );
 
     Ok(MixRecipe {
         transition_type: decision.transition_type,
@@ -296,6 +304,7 @@ pub fn build_mix_recipe_with_options(
         blend_bars,
         duration_secs,
         reference_bpm: timing.reference_bpm,
+        bar_duration_secs: timing.bar_duration_secs,
         tempo_matched: timing.tempo_matched,
         incoming_tempo_ratio: timing.incoming_tempo_ratio,
         fade,
@@ -582,11 +591,7 @@ fn select_transition_window(
     (best_idx, packet.transition_windows[best_idx])
 }
 
-fn local_vocal_density(
-    features: &TrackFeatures,
-    window: TrackWindow,
-    is_outgoing: bool,
-) -> f32 {
+fn local_vocal_density(features: &TrackFeatures, window: TrackWindow, is_outgoing: bool) -> f32 {
     let mut weighted_sum = 0.0f64;
     let mut overlap_total = 0.0f64;
 
@@ -668,9 +673,17 @@ fn resolve_duration_and_loop(
     if min_bars_avail + 0.25 < target_f {
         if min_bars_avail >= 1.0 {
             let (deck, start_secs, avail) = if out_bars_avail <= in_bars_avail {
-                (DeckTarget::Outgoing, window.outgoing.start_secs, out_bars_avail)
+                (
+                    DeckTarget::Outgoing,
+                    window.outgoing.start_secs,
+                    out_bars_avail,
+                )
             } else {
-                (DeckTarget::Incoming, window.incoming.start_secs, in_bars_avail)
+                (
+                    DeckTarget::Incoming,
+                    window.incoming.start_secs,
+                    in_bars_avail,
+                )
             };
             let length_bars = largest_power_of_two_fitting(avail, 8);
             let repeats = ((target_f / f64::from(length_bars)).ceil() as u8).clamp(1, 16);
@@ -696,9 +709,17 @@ fn resolve_duration_and_loop(
     // to hold a clean phrase during overlap.
     if target_bars >= 4 && (out_vocal >= 0.55 || in_vocal >= 0.55) {
         let (deck, start_secs, avail) = if in_vocal >= out_vocal && in_bars_avail >= 2.0 {
-            (DeckTarget::Incoming, window.incoming.start_secs, in_bars_avail)
+            (
+                DeckTarget::Incoming,
+                window.incoming.start_secs,
+                in_bars_avail,
+            )
         } else if out_bars_avail >= 2.0 {
-            (DeckTarget::Outgoing, window.outgoing.start_secs, out_bars_avail)
+            (
+                DeckTarget::Outgoing,
+                window.outgoing.start_secs,
+                out_bars_avail,
+            )
         } else {
             return (target_bars, target_f * bar_duration_secs, None);
         };
@@ -933,7 +954,11 @@ fn select_effects(
             }),
         },
         TransitionType::EchoOut => {
-            let amount = decision.controls.effect_amount.unwrap_or(0.5).clamp(0.0, 1.0);
+            let amount = decision
+                .controls
+                .effect_amount
+                .unwrap_or(0.5)
+                .clamp(0.0, 1.0);
             let beat_division = if reference_bpm >= 140.0 {
                 EchoDivision::Half
             } else if reference_bpm >= 115.0 {
@@ -1232,9 +1257,15 @@ mod tests {
         assert_eq!(recipe.window_index, 1);
         assert!(recipe.tempo_matched);
         assert!((recipe.incoming_tempo_ratio - 1.0).abs() < 1e-6);
+        assert!((recipe.bar_duration_secs - 2.0).abs() < 1e-6);
         assert_eq!(recipe.blend_bars, 8);
         assert!((recipe.duration_secs - 16.0).abs() < 1e-6);
         assert_eq!(recipe.loop_plan, None);
+
+        packet.candidate.bpm = Some(240.0); // double-time
+        let cand = track_features(Some(240.0), Some(Meter::FourFour), 0.1, 0.1, 0.1, vec![]);
+        let recipe = build_mix_recipe(&packet, &curr, &cand, &decision).unwrap();
+        assert!((recipe.incoming_tempo_ratio - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1255,6 +1286,7 @@ mod tests {
         let snapped = build_mix_recipe(&packet, &curr_3_4, &cand, &decision).unwrap();
         assert_eq!(snapped.blend_bars, 8);
         assert!((snapped.duration_secs - 12.0).abs() < 1e-6); // 8 * 1.5s/bar in 3/4
+        assert!((snapped.bar_duration_secs - 1.5).abs() < 1e-6);
 
         let exact_opts = EngineOptions {
             beats_per_bar: None,
@@ -1294,8 +1326,14 @@ mod tests {
                 confidence: 0.9,
             },
         ];
-        let curr_clean_outro =
-            track_features(Some(120.0), Some(Meter::FourFour), 0.7, 0.1, 0.05, out_sections);
+        let curr_clean_outro = track_features(
+            Some(120.0),
+            Some(Meter::FourFour),
+            0.7,
+            0.1,
+            0.05,
+            out_sections,
+        );
         let cand_clean_intro =
             track_features(Some(120.0), Some(Meter::FourFour), 0.6, 0.05, 0.1, vec![]);
 
