@@ -1,13 +1,13 @@
 //! Deterministic offline audio rendering from source tracks and mix recipes.
 
 use std::{
-    fs::{self, File, OpenOptions},
-    io::BufWriter,
+    fs,
     path::{Path, PathBuf},
 };
 
 use crate::{
     decode::decode_stereo_file_with_target_rate,
+    export::{ExportError, WavExporter},
     transition_engine::{
         DeckEqAutomation, DeckTarget, EchoDivision, FadeCurve, FilterType, LoopPlan, MixRecipe,
     },
@@ -102,6 +102,26 @@ impl From<hound::Error> for RendererError {
     }
 }
 
+impl From<ExportError> for RendererError {
+    fn from(error: ExportError) -> Self {
+        match error {
+            ExportError::Io(error) => Self::Io(error),
+            ExportError::Wav(error) => Self::Wav(error),
+            ExportError::OutputExists(path) => Self::OutputExists(path),
+            ExportError::InvalidSampleRate => {
+                Self::InvalidOptions("sample_rate must be greater than zero".to_owned())
+            }
+            ExportError::InvalidExtension(path) => Self::InvalidOptions(format!(
+                "WAV output path must use the .wav extension: {}",
+                path.display()
+            )),
+            ExportError::InvalidInterleavedSamples => Self::InvalidOptions(
+                "renderer produced an invalid number of stereo samples".to_owned(),
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StereoAudio {
     samples: Vec<f32>,
@@ -134,21 +154,10 @@ pub fn render_sequence_with_options<P: AsRef<Path>>(
     options: &RenderOptions,
 ) -> Result<RenderSummary, RendererError> {
     validate_sequence(tracks, recipes, options)?;
-    let output_path = output_path.as_ref();
-    validate_output_path(tracks, output_path, options.overwrite)?;
+    let output_path = crate::export::wav_path(output_path.as_ref())?;
+    validate_output_path(tracks, &output_path, options.overwrite)?;
 
-    let mut output_guard = OutputGuard::create(output_path, options.overwrite)?;
-    let spec = hound::WavSpec {
-        channels: 2,
-        sample_rate: options.sample_rate,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let writer = hound::WavWriter::new(BufWriter::new(output_guard.file.take().unwrap()), spec)?;
-    let mut writer = CountedWavWriter {
-        writer: Some(writer),
-        frames_written: 0,
-    };
+    let mut writer = WavExporter::create(&output_path, options.sample_rate, options.overwrite)?;
 
     let mut current = decode_stereo(tracks[0].as_ref(), options.sample_rate)?;
     let mut current_cursor = 0usize;
@@ -172,11 +181,13 @@ pub fn render_sequence_with_options<P: AsRef<Path>>(
                 ),
             });
         }
-        writer.write_audio(&slice_audio(&current, current_cursor, outgoing_cue))?;
+        writer.write_interleaved_stereo(
+            &slice_audio(&current, current_cursor, outgoing_cue).samples,
+        )?;
 
         let (transition_audio, incoming_cursor) =
             render_transition(&current, &next, recipe, options.sample_rate, index)?;
-        writer.write_audio(&transition_audio)?;
+        writer.write_interleaved_stereo(&transition_audio.samples)?;
 
         if let Some(next_recipe) = recipes.get(index + 1) {
             let next_outgoing =
@@ -189,9 +200,13 @@ pub fn render_sequence_with_options<P: AsRef<Path>>(
                     ),
                 });
             }
-            writer.write_audio(&slice_audio(&next, incoming_cursor, next_outgoing))?;
+            writer.write_interleaved_stereo(
+                &slice_audio(&next, incoming_cursor, next_outgoing).samples,
+            )?;
         } else {
-            writer.write_audio(&slice_audio(&next, incoming_cursor, next.frames()))?;
+            writer.write_interleaved_stereo(
+                &slice_audio(&next, incoming_cursor, next.frames()).samples,
+            )?;
         }
 
         current = next;
@@ -203,16 +218,15 @@ pub fn render_sequence_with_options<P: AsRef<Path>>(
     }
 
     if recipes.is_empty() {
-        writer.write_audio(&current)?;
+        writer.write_interleaved_stereo(&current.samples)?;
     }
 
-    let frames_written = writer.finish()?;
-    output_guard.commit();
+    let exported = writer.finish()?;
     Ok(RenderSummary {
-        output_path: output_path.to_owned(),
-        sample_rate: options.sample_rate,
-        channels: 2,
-        frames_written,
+        output_path: exported.output_path,
+        sample_rate: exported.sample_rate,
+        channels: exported.channels,
+        frames_written: exported.frames_written,
     })
 }
 
@@ -243,7 +257,7 @@ fn validate_output_path<P: AsRef<Path>>(
     output: &Path,
     overwrite: bool,
 ) -> Result<(), RendererError> {
-    let output_resolved = resolve_output_path(output)?;
+    let output_resolved = crate::export::resolve_wav_path(output)?;
     for track in tracks {
         let input = fs::canonicalize(track.as_ref())?;
         if input == output_resolved {
@@ -254,89 +268,6 @@ fn validate_output_path<P: AsRef<Path>>(
         return Err(RendererError::OutputExists(output.to_owned()));
     }
     Ok(())
-}
-
-fn resolve_output_path(output: &Path) -> Result<PathBuf, RendererError> {
-    if output.exists() {
-        return fs::canonicalize(output).map_err(RendererError::Io);
-    }
-    let file_name = output
-        .file_name()
-        .ok_or_else(|| RendererError::InvalidOptions("output path must name a file".to_owned()))?;
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok(fs::canonicalize(parent)?.join(file_name))
-}
-
-struct OutputGuard {
-    path: PathBuf,
-    file: Option<File>,
-    committed: bool,
-}
-
-impl OutputGuard {
-    fn create(path: &Path, overwrite: bool) -> Result<Self, RendererError> {
-        let mut options = OpenOptions::new();
-        options.write(true).create(true);
-        if overwrite {
-            options.truncate(true);
-        } else {
-            options.create_new(true);
-        }
-        let file = match options.open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(RendererError::OutputExists(path.to_owned()));
-            }
-            Err(error) => return Err(RendererError::Io(error)),
-        };
-        Ok(Self {
-            path: path.to_owned(),
-            file: Some(file),
-            committed: false,
-        })
-    }
-
-    fn commit(&mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for OutputGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-struct CountedWavWriter {
-    writer: Option<hound::WavWriter<BufWriter<File>>>,
-    frames_written: u64,
-}
-
-impl CountedWavWriter {
-    fn write_audio(&mut self, audio: &StereoAudio) -> Result<(), RendererError> {
-        let writer = self.writer.as_mut().expect("writer exists until finish");
-        for [left, right] in audio.samples.as_chunks::<2>().0 {
-            writer.write_sample(float_to_i16(*left))?;
-            writer.write_sample(float_to_i16(*right))?;
-        }
-        self.frames_written += audio.frames() as u64;
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<u64, RendererError> {
-        let writer = self.writer.take().expect("writer exists until finish");
-        writer.finalize()?;
-        Ok(self.frames_written)
-    }
-}
-
-fn float_to_i16(sample: f32) -> i16 {
-    (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
 }
 
 fn decode_stereo(path: &Path, target_rate: u32) -> Result<StereoAudio, RendererError> {
@@ -1006,10 +937,14 @@ mod tests {
         .unwrap();
         let frames = (sample_rate as f32 * seconds) as usize;
         for _ in 0..frames {
-            writer.write_sample(float_to_i16(left)).unwrap();
-            writer.write_sample(float_to_i16(right)).unwrap();
+            writer.write_sample(test_float_to_i16(left)).unwrap();
+            writer.write_sample(test_float_to_i16(right)).unwrap();
         }
         writer.finalize().unwrap();
+    }
+
+    fn test_float_to_i16(sample: f32) -> i16 {
+        (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16
     }
 
     fn flat_eq(level: f32) -> DeckEqAutomation {
@@ -1168,6 +1103,24 @@ mod tests {
         assert!(matches!(
             render_sequence(&[&source], &[], &output),
             Err(RendererError::OutputExists(_))
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn renderer_uses_wav_extension_policy_from_exporter() {
+        let dir = temp_dir();
+        let source = dir.join("source.wav");
+        let output_without_extension = dir.join("mix");
+        write_test_wav(&source, OUTPUT_SAMPLE_RATE, 0.25, 0.2, -0.2);
+
+        let summary =
+            render_sequence(&[&source], &[], &output_without_extension).expect("render succeeds");
+        assert_eq!(summary.output_path, dir.join("mix.wav"));
+        assert!(summary.output_path.exists());
+        assert!(matches!(
+            render_sequence(&[&source], &[], dir.join("mix.mp3")),
+            Err(RendererError::InvalidOptions(_))
         ));
         fs::remove_dir_all(dir).unwrap();
     }
