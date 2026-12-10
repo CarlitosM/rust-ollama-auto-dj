@@ -12,7 +12,7 @@ use symphonia::core::meta::MetadataOptions;
 /// Standard sample rate for music analysis and feature extraction (Hz).
 pub const TARGET_SAMPLE_RATE: u32 = 22_050;
 
-/// The largest mono PCM block passed to a decode callback.
+/// The maximum number of output frames per decode callback.
 const OUTPUT_CHUNK_SIZE: usize = 4_096;
 
 /// The odd number of taps lets the FIR filter be centered on a source sample.
@@ -34,6 +34,17 @@ pub struct DecodedAudioInfo {
     pub duration_secs: f64,
 }
 
+/// Metadata for stereo PCM emitted at a requested sample rate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedStereoAudioInfo {
+    /// Number of stereo frames emitted at `sample_rate`.
+    pub frame_count: usize,
+    pub sample_rate: u32,
+    pub original_sample_rate: u32,
+    pub original_channels: usize,
+    pub duration_secs: f64,
+}
+
 #[derive(Debug)]
 pub enum DecodeError {
     Io(std::io::Error),
@@ -41,6 +52,7 @@ pub enum DecodeError {
     NoAudioTrack,
     MissingCodecParams,
     EmptyAudio,
+    UnsupportedChannels(usize),
     /// A target rate of zero has no meaningful sample clock.
     ZeroTargetSampleRate,
     /// The demuxer or decoder needs to be reset, as happens for chained Ogg streams.
@@ -74,6 +86,10 @@ impl std::fmt::Display for DecodeError {
             Self::NoAudioTrack => write!(f, "No supported audio track found"),
             Self::MissingCodecParams => write!(f, "Missing audio codec parameters"),
             Self::EmptyAudio => write!(f, "Audio file contains no playable samples"),
+            Self::UnsupportedChannels(channels) => write!(
+                f,
+                "Stereo decode supports mono or stereo sources, got {channels} channels"
+            ),
             Self::ZeroTargetSampleRate => write!(f, "Target sample rate must be greater than zero"),
             Self::StreamResetRequired => write!(
                 f,
@@ -129,6 +145,7 @@ fn downmix_to_mono_into(interleaved: &[f32], channels: usize, mono: &mut Vec<f32
 struct StreamingFirResampler {
     from_rate: u32,
     to_rate: u32,
+    channels: usize,
     passthrough: bool,
     pending: VecDeque<f32>,
     pending_start: u64,
@@ -138,21 +155,23 @@ struct StreamingFirResampler {
 }
 
 impl StreamingFirResampler {
-    fn new(from_rate: u32, to_rate: u32) -> Self {
+    fn new(from_rate: u32, to_rate: u32, channels: usize) -> Self {
         debug_assert!(from_rate > 0);
         debug_assert!(to_rate > 0);
+        debug_assert!(channels > 0);
 
         Self {
             from_rate,
             to_rate,
+            channels,
             // Avoid even the small pass-band change of a 95%-Nyquist FIR when
             // no sample-rate conversion is needed.
             passthrough: from_rate == to_rate,
-            pending: VecDeque::with_capacity(FIR_TAPS + 2),
+            pending: VecDeque::with_capacity((FIR_TAPS + 2) * channels),
             pending_start: 0,
             input_frames: 0,
             next_output: 0,
-            output_chunk: Vec::with_capacity(OUTPUT_CHUNK_SIZE),
+            output_chunk: Vec::with_capacity(OUTPUT_CHUNK_SIZE * channels),
         }
     }
 
@@ -161,20 +180,24 @@ impl StreamingFirResampler {
         F: FnMut(&[f32]),
     {
         if self.passthrough {
-            for &sample in input {
-                self.input_frames += 1;
-                self.next_output += 1;
-                self.emit(sample, on_samples);
+            debug_assert_eq!(input.len() % self.channels, 0);
+            let frames = input.len() / self.channels;
+            self.input_frames += frames as u64;
+            self.next_output += frames as u64;
+            for chunk in input.chunks(OUTPUT_CHUNK_SIZE * self.channels) {
+                on_samples(chunk);
             }
             return;
         }
 
         // Appending and draining one source frame at a time keeps `pending`
         // bounded even if a decoder happens to return an unusually large packet.
-        for &sample in input {
-            self.pending.push_back(sample);
+        let mut frame_samples = vec![0.0f32; self.channels];
+        let mut weighted_sums = vec![0.0f64; self.channels];
+        for frame in input.chunks_exact(self.channels) {
+            self.pending.extend(frame.iter().copied());
             self.input_frames += 1;
-            self.emit_ready(on_samples);
+            self.emit_ready(on_samples, &mut frame_samples, &mut weighted_sums);
         }
     }
 
@@ -188,10 +211,12 @@ impl StreamingFirResampler {
         }
 
         let output_len = rounded_output_length(self.input_frames, self.from_rate, self.to_rate);
+        let mut frame = vec![0.0f32; self.channels];
+        let mut weighted_sums = vec![0.0f64; self.channels];
         while self.next_output < output_len {
-            let sample = self.filter_output();
+            self.filter_output(&mut frame, &mut weighted_sums);
             self.next_output += 1;
-            self.emit(sample, on_samples);
+            self.emit_samples(&frame, on_samples);
             self.discard_unused_history();
         }
         self.flush(on_samples);
@@ -201,7 +226,7 @@ impl StreamingFirResampler {
         usize::try_from(self.next_output).expect("decoded sample count does not fit usize")
     }
 
-    fn emit_ready<F>(&mut self, on_samples: &mut F)
+    fn emit_ready<F>(&mut self, on_samples: &mut F, frame: &mut [f32], weighted_sums: &mut [f64])
     where
         F: FnMut(&[f32]),
     {
@@ -223,9 +248,9 @@ impl StreamingFirResampler {
                 break;
             }
 
-            let sample = self.filter_output();
+            self.filter_output(frame, weighted_sums);
             self.next_output += 1;
-            self.emit(sample, on_samples);
+            self.emit_samples(frame, on_samples);
             self.discard_unused_history();
         }
     }
@@ -241,61 +266,68 @@ impl StreamingFirResampler {
         )
     }
 
-    fn filter_output(&self) -> f32 {
+    fn filter_output(&self, output: &mut [f32], weighted_sums: &mut [f64]) {
         debug_assert!(!self.pending.is_empty());
         let (center, phase) = self.next_position();
         let cutoff =
             0.475 * f64::from(self.from_rate.min(self.to_rate)) / f64::from(self.from_rate);
-        let mut weighted_sum = 0.0f64;
+        weighted_sums.fill(0.0);
         let mut coefficient_sum = 0.0f64;
-
         for tap in -(FIR_HALF_TAPS as i64)..=(FIR_HALF_TAPS as i64) {
             let distance = phase - tap as f64;
             let coefficient = low_pass_coefficient(cutoff, distance, tap);
             let source_index = center as i128 + tap as i128;
-            weighted_sum += f64::from(self.sample_at(source_index)) * coefficient;
+            for (channel, sum) in weighted_sums.iter_mut().enumerate() {
+                *sum += f64::from(self.sample_at(source_index, channel)) * coefficient;
+            }
             coefficient_sum += coefficient;
         }
-
         // Per-sample normalization makes a constant signal remain constant,
         // including where replicated endpoint samples occur.
-        (weighted_sum / coefficient_sum) as f32
+        for (sample, sum) in output.iter_mut().zip(weighted_sums) {
+            *sample = (*sum / coefficient_sum) as f32;
+        }
     }
 
-    fn sample_at(&self, index: i128) -> f32 {
+    fn sample_at(&self, index: i128, channel: usize) -> f32 {
         if index < 0 {
-            return *self.pending.front().expect("first endpoint is available");
+            return self.pending[channel];
         }
 
         let index = index as u128;
         if index >= u128::from(self.input_frames) {
-            return *self.pending.back().expect("last endpoint is available");
+            return self.pending[self.pending.len() - self.channels + channel];
         }
 
         let index = u64::try_from(index).expect("source index does not fit u64");
-        let offset = index
+        let frame_offset = index
             .checked_sub(self.pending_start)
             .expect("FIR history was discarded too early");
-        self.pending[usize::try_from(offset).expect("FIR history offset does not fit usize")]
+        let offset = usize::try_from(frame_offset).expect("FIR history offset does not fit usize")
+            * self.channels
+            + channel;
+        self.pending[offset]
     }
 
     fn discard_unused_history(&mut self) {
         let (next_center, _) = self.next_position();
         let first_needed = next_center.saturating_sub(FIR_HALF_TAPS);
         while self.pending_start < first_needed {
-            self.pending
-                .pop_front()
-                .expect("FIR history was empty while discarding");
+            for _ in 0..self.channels {
+                self.pending
+                    .pop_front()
+                    .expect("FIR history was empty while discarding");
+            }
             self.pending_start += 1;
         }
     }
 
-    fn emit<F>(&mut self, sample: f32, on_samples: &mut F)
+    fn emit_samples<F>(&mut self, samples: &[f32], on_samples: &mut F)
     where
         F: FnMut(&[f32]),
     {
-        self.output_chunk.push(sample);
-        if self.output_chunk.len() == OUTPUT_CHUNK_SIZE {
+        self.output_chunk.extend_from_slice(samples);
+        if self.output_chunk.len() >= OUTPUT_CHUNK_SIZE * self.channels {
             on_samples(&self.output_chunk);
             self.output_chunk.clear();
         }
@@ -347,8 +379,67 @@ where
 pub fn decode_file_with_target_rate<F>(
     path: &Path,
     target_sample_rate: u32,
-    mut on_samples: F,
+    on_samples: F,
 ) -> Result<DecodedAudioInfo, DecodeError>
+where
+    F: FnMut(&[f32]),
+{
+    let (sample_count, original_sample_rate, original_channels) =
+        decode_interleaved_with_target_rate(
+            path,
+            target_sample_rate,
+            OutputChannels::Mono,
+            on_samples,
+        )?;
+    Ok(DecodedAudioInfo {
+        sample_count,
+        sample_rate: target_sample_rate,
+        original_sample_rate,
+        original_channels,
+        duration_secs: sample_count as f64 / target_sample_rate as f64,
+    })
+}
+
+/// Decode an audio file as stereo and resample to `target_sample_rate`.
+/// Mono sources are duplicated to both output channels; sources with more than
+/// two channels are rejected because no renderer downmix policy is defined.
+/// Callbacks receive no more than 4,096 interleaved stereo frames.
+pub fn decode_stereo_file_with_target_rate<F>(
+    path: &Path,
+    target_sample_rate: u32,
+    on_samples: F,
+) -> Result<DecodedStereoAudioInfo, DecodeError>
+where
+    F: FnMut(&[f32]),
+{
+    let (frame_count, original_sample_rate, original_channels) =
+        decode_interleaved_with_target_rate(
+            path,
+            target_sample_rate,
+            OutputChannels::Stereo,
+            on_samples,
+        )?;
+    Ok(DecodedStereoAudioInfo {
+        frame_count,
+        sample_rate: target_sample_rate,
+        original_sample_rate,
+        original_channels,
+        duration_secs: frame_count as f64 / target_sample_rate as f64,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum OutputChannels {
+    Mono,
+    Stereo,
+}
+
+fn decode_interleaved_with_target_rate<F>(
+    path: &Path,
+    target_sample_rate: u32,
+    output_channels: OutputChannels,
+    mut on_samples: F,
+) -> Result<(usize, u32, usize), DecodeError>
 where
     F: FnMut(&[f32]),
 {
@@ -387,7 +478,7 @@ where
         .make_audio_decoder(audio_params, &AudioDecoderOptions::default())?;
 
     let mut packet_samples = Vec::new();
-    let mut mono_samples = Vec::new();
+    let mut converted_samples = Vec::new();
     let mut stream_format: Option<(u32, usize)> = None;
     let mut resampler: Option<StreamingFirResampler> = None;
 
@@ -425,19 +516,40 @@ where
                     }
                 } else {
                     stream_format = Some(current_format);
+                    let channels = match output_channels {
+                        OutputChannels::Mono => 1,
+                        OutputChannels::Stereo => 2,
+                    };
                     resampler = Some(StreamingFirResampler::new(
                         current_format.0,
                         target_sample_rate,
+                        channels,
                     ));
                 }
 
                 packet_samples.resize(audio_buffer.samples_interleaved(), 0.0);
                 audio_buffer.copy_to_slice_interleaved(&mut packet_samples);
-                downmix_to_mono_into(&packet_samples, current_format.1, &mut mono_samples);
+                match output_channels {
+                    OutputChannels::Mono => downmix_to_mono_into(
+                        &packet_samples,
+                        current_format.1,
+                        &mut converted_samples,
+                    ),
+                    OutputChannels::Stereo => {
+                        if current_format.1 > 2 {
+                            return Err(DecodeError::UnsupportedChannels(current_format.1));
+                        }
+                        interleaved_to_stereo_into(
+                            &packet_samples,
+                            current_format.1,
+                            &mut converted_samples,
+                        );
+                    }
+                }
                 resampler
                     .as_mut()
                     .expect("resampler is initialized with the first decoded buffer")
-                    .push(&mono_samples, &mut on_samples);
+                    .push(&converted_samples, &mut on_samples);
             }
             Err(Error::ResetRequired) => return Err(DecodeError::StreamResetRequired),
             Err(Error::IoError(_)) | Err(Error::DecodeError(_)) => continue,
@@ -453,15 +565,23 @@ where
         return Err(DecodeError::EmptyAudio);
     }
     resampler.finish(&mut on_samples);
-    let sample_count = resampler.output_count();
-
-    Ok(DecodedAudioInfo {
-        sample_count,
-        sample_rate: target_sample_rate,
+    Ok((
+        resampler.output_count(),
         original_sample_rate,
         original_channels,
-        duration_secs: sample_count as f64 / target_sample_rate as f64,
-    })
+    ))
+}
+
+fn interleaved_to_stereo_into(interleaved: &[f32], channels: usize, stereo: &mut Vec<f32>) {
+    stereo.clear();
+    if channels == 1 {
+        stereo.reserve(interleaved.len() * 2);
+        for &sample in interleaved {
+            stereo.extend_from_slice(&[sample, sample]);
+        }
+    } else {
+        stereo.extend_from_slice(interleaved);
+    }
 }
 
 #[cfg(test)]
@@ -474,7 +594,7 @@ mod tests {
         to_rate: u32,
         chunks: &[usize],
     ) -> Vec<f32> {
-        let mut resampler = StreamingFirResampler::new(from_rate, to_rate);
+        let mut resampler = StreamingFirResampler::new(from_rate, to_rate, 1);
         let mut output = Vec::new();
         let mut offset = 0;
 
@@ -613,6 +733,39 @@ mod tests {
     }
 
     #[test]
+    fn stereo_fir_resampling_preserves_channels_and_suppresses_aliasing() {
+        let frames = 48_000;
+        let mut input = Vec::with_capacity(frames * 2);
+        for frame in 0..frames {
+            let phase = frame as f32 / 48_000.0;
+            input.push((std::f32::consts::TAU * 1_000.0 * phase).sin());
+            input.push((std::f32::consts::TAU * 23_000.0 * phase).sin());
+        }
+
+        let mut resampler = StreamingFirResampler::new(48_000, 44_100, 2);
+        let mut output = Vec::new();
+        resampler.push(&input, &mut |chunk| output.extend_from_slice(chunk));
+        resampler.finish(&mut |chunk| output.extend_from_slice(chunk));
+
+        assert_eq!(output.len() / 2, 44_100);
+        let edge = FIR_TAPS * 2;
+        let output_frames = output[edge..output.len() - edge].as_chunks::<2>().0;
+        let right = output_frames
+            .iter()
+            .map(|[_, right]| f64::from(*right))
+            .collect::<Vec<_>>();
+        let rms =
+            (right.iter().map(|sample| sample * sample).sum::<f64>() / right.len() as f64).sqrt();
+        assert!(rms < 0.05, "out-of-band tone RMS was {rms}");
+        let left_rms = output_frames
+            .iter()
+            .map(|[left, _]| f64::from(*left).powi(2))
+            .sum::<f64>()
+            / right.len() as f64;
+        assert!(left_rms.sqrt() > 0.6);
+    }
+
+    #[test]
     fn zero_target_rate_is_rejected_before_opening_the_file() {
         let result = decode_file_with_target_rate(Path::new("does-not-exist.wav"), 0, |_| {});
         assert!(matches!(result, Err(DecodeError::ZeroTargetSampleRate)));
@@ -691,5 +844,43 @@ mod tests {
         assert!(callback_sizes.iter().all(|&size| size <= OUTPUT_CHUNK_SIZE));
         assert_eq!(callback_sizes.into_iter().sum::<usize>(), info.sample_count);
         assert!(max_amplitude > 0.5);
+    }
+
+    #[test]
+    fn stereo_decode_resamples_and_preserves_channel_separation() {
+        let path = std::env::temp_dir().join(format!(
+            "stereo_decode_test_{}_{}.wav",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("unnamed")
+        ));
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..4_800 {
+            writer.write_sample(8_000i16).unwrap();
+            writer.write_sample(-16_000i16).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mut decoded = Vec::new();
+        let info = decode_stereo_file_with_target_rate(&path, 44_100, |chunk| {
+            decoded.extend_from_slice(chunk);
+        })
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(info.frame_count, 4_410);
+        assert_eq!(info.original_sample_rate, 48_000);
+        assert_eq!(info.original_channels, 2);
+        assert_eq!(decoded.len(), info.frame_count * 2);
+        assert!(decoded.as_chunks::<2>().0.iter().all(|[left, right]| {
+            (*left - 8_000.0 / 32_768.0).abs() < 0.01 && (*right + 16_000.0 / 32_768.0).abs() < 0.01
+        }));
     }
 }

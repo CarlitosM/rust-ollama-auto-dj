@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+hound = "3.5"
 lofty = "0.25"
 ollama-rs = { version = "0.3.7", default-features = false, features = ["rustls"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
