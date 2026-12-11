@@ -154,6 +154,7 @@ pub fn render_sequence_with_options<P: AsRef<Path>>(
     options: &RenderOptions,
 ) -> Result<RenderSummary, RendererError> {
     validate_sequence(tracks, recipes, options)?;
+    validate_recipe_order(recipes, options.sample_rate)?;
     let output_path = crate::export::wav_path(output_path.as_ref())?;
     validate_output_path(tracks, &output_path, options.overwrite)?;
 
@@ -228,6 +229,64 @@ pub fn render_sequence_with_options<P: AsRef<Path>>(
         channels: exported.channels,
         frames_written: exported.frames_written,
     })
+}
+
+/// Verify that every incoming transition leaves enough source audio for the
+/// following transition's outgoing cue. This is independent of decoding and
+/// lets a planner reject an invalid recipe chain before rendering files.
+pub fn validate_recipe_order(recipes: &[MixRecipe], sample_rate: u32) -> Result<(), RendererError> {
+    if sample_rate == 0 {
+        return Err(RendererError::InvalidOptions(
+            "sample_rate must be greater than zero".to_owned(),
+        ));
+    }
+
+    for (index, pair) in recipes.windows(2).enumerate() {
+        let incoming_cursor = incoming_source_cursor(&pair[0], sample_rate);
+        let next_outgoing = seconds_to_frame(pair[1].outgoing_cue_secs, sample_rate);
+        if incoming_cursor > next_outgoing {
+            return Err(RendererError::InvalidRecipe {
+                index,
+                reason: format!(
+                    "incoming transition consumes past the next outgoing cue ({incoming_cursor} > {next_outgoing} frames)"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn incoming_source_cursor(recipe: &MixRecipe, sample_rate: u32) -> usize {
+    let incoming_start = seconds_to_frame(recipe.window.incoming.start_secs, sample_rate);
+    if recipe.duration_secs <= 0.0 {
+        return incoming_start;
+    }
+
+    let target_frames = seconds_to_frame(recipe.duration_secs, sample_rate).max(1);
+    let incoming_speed = recipe.incoming_tempo_ratio;
+    let mut cursor = match recipe
+        .loop_plan
+        .filter(|plan| plan.deck == DeckTarget::Incoming)
+    {
+        Some(plan) => seconds_to_frame(
+            plan.start_secs
+                + recipe.bar_duration_secs
+                    * f64::from(plan.length_bars)
+                    * f64::from(incoming_speed),
+            sample_rate,
+        ),
+        None => incoming_start
+            .saturating_add((target_frames as f64 * f64::from(incoming_speed)).ceil() as usize),
+    };
+    if let Some(echo) = recipe.effects.echo {
+        let tail_frames = seconds_to_frame(
+            recipe.bar_duration_secs * f64::from(echo.tail_bars),
+            sample_rate,
+        );
+        cursor =
+            cursor.saturating_add((tail_frames as f64 * f64::from(incoming_speed)).ceil() as usize);
+    }
+    cursor
 }
 
 fn validate_sequence<P: AsRef<Path>>(
@@ -1008,6 +1067,21 @@ mod tests {
                 drop_cut: None,
             },
         }
+    }
+
+    #[test]
+    fn recipe_order_rejects_an_incoming_transition_that_passes_the_next_cue() {
+        let first = recipe();
+        let mut second = recipe();
+        second.outgoing_cue_secs = 0.5;
+
+        assert!(matches!(
+            validate_recipe_order(&[first.clone(), second.clone()], OUTPUT_SAMPLE_RATE),
+            Err(RendererError::InvalidRecipe { index: 0, .. })
+        ));
+
+        second.outgoing_cue_secs = 1.0;
+        assert!(validate_recipe_order(&[first, second], OUTPUT_SAMPLE_RATE).is_ok());
     }
 
     #[test]

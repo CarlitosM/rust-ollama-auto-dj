@@ -1,101 +1,515 @@
-use rust_ollama_auto_dj::{analyze, decode, features, ingest};
+use std::{
+    collections::HashMap,
+    error::Error,
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
 
-fn main() {
-    let music_dir = std::env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("Usage: rust-ollama-auto-dj <music_folder>");
+use rust_ollama_auto_dj::{
+    analyze::{TrackAnalysis, TrackAnalyzer},
+    classifier::OllamaClassifier,
+    decode, features,
+    ingest::{self, TrackMeta},
+    planner::{self, PlannerTrack},
+    renderer, transition_engine,
+};
+
+#[cfg(test)]
+use rust_ollama_auto_dj::planner::ClassifierFeaturePacket;
+
+struct CliOptions {
+    music_folder: PathBuf,
+    output_path: PathBuf,
+}
+
+struct MixPlan {
+    track_indices: Vec<usize>,
+    recipes: Vec<transition_engine::MixRecipe>,
+}
+
+#[derive(Clone)]
+struct SearchState {
+    track_indices: Vec<usize>,
+    recipes: Vec<transition_engine::MixRecipe>,
+}
+
+#[tokio::main]
+async fn main() {
+    let options = match parse_cli_args(std::env::args_os().skip(1)) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+
+    if let Err(error) = run_pipeline(options).await {
+        eprintln!("Mix pipeline failed: {error}");
         std::process::exit(1);
-    });
-
-    match ingest::ingest_folder(std::path::Path::new(&music_dir)) {
-        Ok(tracks) => {
-            println!("Ingested {} tracks:", tracks.len());
-            for t in &tracks {
-                println!(
-                    "  {} — {} / {}",
-                    t.title.as_deref().unwrap_or("(untitled)"),
-                    t.artist.as_deref().unwrap_or("(unknown)"),
-                    t.album.as_deref().unwrap_or("(no album)"),
-                );
-            }
-
-            if let Some(first) = tracks.first() {
-                println!("\nDecoding first track: {}", first.file_path);
-                let mut analyzer = match analyze::TrackAnalyzer::new(decode::TARGET_SAMPLE_RATE) {
-                    Ok(analyzer) => analyzer,
-                    Err(error) => {
-                        eprintln!("  Analyzer setup failed: {error}");
-                        return;
-                    }
-                };
-                match decode::decode_file(std::path::Path::new(&first.file_path), |samples| {
-                    analyzer.push_samples(samples);
-                }) {
-                    Ok(audio) => {
-                        println!(
-                            "  Decoded: {:.2}s, {} samples ({} -> {} Hz, {} -> 1 ch)",
-                            audio.duration_secs,
-                            audio.sample_count,
-                            audio.original_sample_rate,
-                            audio.sample_rate,
-                            audio.original_channels,
-                        );
-                        match analyzer.finish(&audio) {
-                            Ok(analysis) => {
-                                print_analysis_summary(&analysis);
-                                let descriptors = features::extract_features(&analysis, Some(first));
-                                println!("  Descriptors:\n{}", indent_block(&descriptors.to_classification_summary(), "    "));
-                            }
-                            Err(error) => eprintln!("  Analysis failed: {error}"),
-                        }
-                    }
-                    Err(e) => eprintln!("  Decode failed: {e}"),
-                }
-            }
-        }
-        Err(e) => {
-            eprintln!("Ingest failed: {e}");
-            std::process::exit(1);
-        }
     }
 }
 
-fn print_analysis_summary(analysis: &analyze::TrackAnalysis) {
-    let bpm = analysis
-        .bpm
-        .map(|estimate| {
-            format!(
-                "{:.1} BPM ({:.0}%)",
-                estimate.bpm,
-                estimate.confidence * 100.0
-            )
-        })
-        .unwrap_or_else(|| "unknown BPM".to_owned());
-    let key = analysis
-        .key
-        .as_ref()
-        .map(|estimate| format!("{} / {}", estimate.name, estimate.camelot))
-        .unwrap_or_else(|| "unknown key".to_owned());
-    let meter = analysis
-        .meter
-        .map(|estimate| estimate.meter.name())
-        .unwrap_or("unknown meter");
-    println!(
-        "  Analysis: {bpm}; {key}; {meter}; {} beats / {} downbeats",
-        analysis.beats.len(),
-        analysis.downbeats.len(),
-    );
-    println!(
-        "  Structure: intro={}, outro={}, {} breakdown(s), {} drop(s)",
-        analysis.intro.is_some(),
-        analysis.outro.is_some(),
-        analysis.breakdowns.len(),
-        analysis.drops.len(),
-    );
+fn parse_cli_args(mut args: impl Iterator<Item = OsString>) -> Result<CliOptions, String> {
+    let Some(music_folder) = args.next() else {
+        return Err("Usage: rust-ollama-auto-dj <music_folder> [output.wav]".to_owned());
+    };
+    let output_path = args
+        .next()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("mix.wav"));
+    if args.next().is_some() {
+        return Err("Usage: rust-ollama-auto-dj <music_folder> [output.wav]".to_owned());
+    }
+    Ok(CliOptions {
+        music_folder: music_folder.into(),
+        output_path,
+    })
 }
 
-fn indent_block(text: &str, prefix: &str) -> String {
-    text.lines()
-        .map(|line| format!("{prefix}{line}"))
-        .collect::<Vec<_>>()
-        .join("\n")
+async fn run_pipeline(options: CliOptions) -> Result<(), Box<dyn Error>> {
+    let mut tracks = ingest::ingest_folder(&options.music_folder)?;
+    if tracks.is_empty() {
+        return Err(other_error("no readable audio tracks were found"));
+    }
+    tracks.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+    println!("Analyzing {} tracks", tracks.len());
+
+    let descriptors = analyze_tracks(&tracks)?;
+    let plan = if tracks.len() == 1 {
+        MixPlan {
+            track_indices: vec![0],
+            recipes: Vec::new(),
+        }
+    } else {
+        let classifier = OllamaClassifier::from_env()?;
+        build_renderable_plan(&tracks, &descriptors, &classifier).await?
+    };
+
+    println!("Planned sequence:");
+    for (position, &index) in plan.track_indices.iter().enumerate() {
+        println!("  {}. {}", position + 1, display_track(&tracks[index]));
+    }
+
+    let ordered_paths: Vec<PathBuf> = plan
+        .track_indices
+        .iter()
+        .map(|&index| PathBuf::from(&tracks[index].file_path))
+        .collect();
+    let rendered = renderer::render_sequence(&ordered_paths, &plan.recipes, &options.output_path)?;
+    println!(
+        "Exported {} frames ({} Hz stereo PCM16) to {}",
+        rendered.frames_written,
+        rendered.sample_rate,
+        rendered.output_path.display()
+    );
+    Ok(())
+}
+
+fn analyze_tracks(tracks: &[TrackMeta]) -> Result<Vec<features::TrackFeatures>, Box<dyn Error>> {
+    tracks
+        .iter()
+        .enumerate()
+        .map(|(index, metadata)| {
+            println!(
+                "  [{}/{}] {}",
+                index + 1,
+                tracks.len(),
+                display_track(metadata)
+            );
+            let mut analyzer = TrackAnalyzer::new(decode::TARGET_SAMPLE_RATE)?;
+            let decoded = decode::decode_file(Path::new(&metadata.file_path), |samples| {
+                analyzer.push_samples(samples);
+            })?;
+            let analysis: TrackAnalysis = analyzer.finish(&decoded)?;
+            Ok(features::extract_features(&analysis, Some(metadata)))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn build_structural_plan(
+    tracks: &[TrackMeta],
+    descriptors: &[features::TrackFeatures],
+) -> Result<(Vec<usize>, Vec<ClassifierFeaturePacket>), io::Error> {
+    if tracks.len() != descriptors.len() {
+        return Err(io::Error::other(
+            "track metadata and feature counts do not match",
+        ));
+    }
+    if tracks.is_empty() {
+        return Err(io::Error::other("no tracks are available to sequence"));
+    }
+
+    let mut starts: Vec<usize> = (0..tracks.len()).collect();
+    starts.sort_by(|&left, &right| tracks[left].file_path.cmp(&tracks[right].file_path));
+    for start in starts {
+        let mut path = vec![start];
+        let mut packets = Vec::with_capacity(tracks.len().saturating_sub(1));
+        let remaining: Vec<usize> = (0..tracks.len()).filter(|&index| index != start).collect();
+        if extend_structural_plan(tracks, descriptors, remaining, &mut path, &mut packets) {
+            return Ok((path, packets));
+        }
+    }
+    Err(io::Error::other(
+        "no complete sequence with usable transition windows exists",
+    ))
+}
+
+#[cfg(test)]
+fn extend_structural_plan(
+    tracks: &[TrackMeta],
+    descriptors: &[features::TrackFeatures],
+    remaining: Vec<usize>,
+    path: &mut Vec<usize>,
+    packets: &mut Vec<ClassifierFeaturePacket>,
+) -> bool {
+    if remaining.is_empty() {
+        return true;
+    }
+    let current_index = *path.last().expect("a structural path always has a start");
+    let current = PlannerTrack {
+        metadata: &tracks[current_index],
+        features: &descriptors[current_index],
+    };
+    let candidates: Vec<_> = remaining
+        .iter()
+        .map(|&index| PlannerTrack {
+            metadata: &tracks[index],
+            features: &descriptors[index],
+        })
+        .collect();
+
+    for next in planner::rank_next_tracks(current, &candidates)
+        .into_iter()
+        .filter(|candidate| !candidate.transition_windows.is_empty())
+    {
+        let next_index = remaining
+            .iter()
+            .copied()
+            .find(|&index| tracks[index].file_path == next.track.metadata.file_path)
+            .expect("ranked candidates were constructed from remaining tracks");
+        let packet = planner::create_feature_packets(current, std::slice::from_ref(&next))
+            .pop()
+            .expect("a ranked candidate always produces a feature packet");
+        let next_remaining: Vec<_> = remaining
+            .iter()
+            .copied()
+            .filter(|&index| index != next_index)
+            .collect();
+        path.push(next_index);
+        packets.push(packet);
+        if extend_structural_plan(tracks, descriptors, next_remaining, path, packets) {
+            return true;
+        }
+        path.pop();
+        packets.pop();
+    }
+    false
+}
+
+async fn build_renderable_plan(
+    tracks: &[TrackMeta],
+    descriptors: &[features::TrackFeatures],
+    classifier: &OllamaClassifier,
+) -> Result<MixPlan, Box<dyn Error>> {
+    if tracks.len() != descriptors.len() {
+        return Err(other_error(
+            "track metadata and feature counts do not match",
+        ));
+    }
+    if tracks.is_empty() {
+        return Err(other_error("no tracks are available to sequence"));
+    }
+
+    let mut starts: Vec<usize> = (0..tracks.len()).collect();
+    starts.sort_by(|&left, &right| tracks[left].file_path.cmp(&tracks[right].file_path));
+    let mut states: Vec<SearchState> = starts
+        .into_iter()
+        .rev()
+        .map(|start| SearchState {
+            track_indices: vec![start],
+            recipes: Vec::with_capacity(tracks.len().saturating_sub(1)),
+        })
+        .collect();
+    let mut classified_edges: HashMap<(usize, usize), transition_engine::MixRecipe> =
+        HashMap::new();
+
+    while let Some(state) = states.pop() {
+        if state.track_indices.len() == tracks.len() {
+            return Ok(MixPlan {
+                track_indices: state.track_indices,
+                recipes: state.recipes,
+            });
+        }
+
+        let current_index = *state
+            .track_indices
+            .last()
+            .expect("search states have a start");
+        let current = PlannerTrack {
+            metadata: &tracks[current_index],
+            features: &descriptors[current_index],
+        };
+        let remaining: Vec<usize> = (0..tracks.len())
+            .filter(|index| !state.track_indices.contains(index))
+            .collect();
+        let candidates: Vec<_> = remaining
+            .iter()
+            .map(|&index| PlannerTrack {
+                metadata: &tracks[index],
+                features: &descriptors[index],
+            })
+            .collect();
+        let ranked: Vec<_> = planner::rank_next_tracks(current, &candidates)
+            .into_iter()
+            .filter(|candidate| !candidate.transition_windows.is_empty())
+            .collect();
+
+        for next in ranked.into_iter().rev() {
+            let next_index = remaining
+                .iter()
+                .copied()
+                .find(|&index| tracks[index].file_path == next.track.metadata.file_path)
+                .expect("ranked candidates were constructed from remaining tracks");
+            let recipe = if let Some(cached) = classified_edges.get(&(current_index, next_index)) {
+                cached.clone()
+            } else {
+                let packet = planner::create_feature_packets(current, std::slice::from_ref(&next))
+                    .pop()
+                    .expect("a ranked candidate always produces a feature packet");
+                println!(
+                    "Classifying transition: {} -> {}",
+                    display_track(&tracks[current_index]),
+                    display_track(&tracks[next_index])
+                );
+                let decision = classifier.classify(&packet).await?;
+                let recipe = transition_engine::build_mix_recipe(
+                    &packet,
+                    &descriptors[current_index],
+                    &descriptors[next_index],
+                    &decision,
+                )?;
+                classified_edges.insert((current_index, next_index), recipe.clone());
+                recipe
+            };
+
+            let mut next_state = state.clone();
+            next_state.track_indices.push(next_index);
+            next_state.recipes.push(recipe);
+            if renderer::validate_recipe_order(&next_state.recipes, renderer::OUTPUT_SAMPLE_RATE)
+                .is_ok()
+            {
+                states.push(next_state);
+            }
+        }
+    }
+
+    Err(other_error(
+        "no complete renderable sequence exists after validating transition runway",
+    ))
+}
+
+fn display_track(metadata: &TrackMeta) -> &str {
+    metadata
+        .title
+        .as_deref()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or(&metadata.file_path)
+}
+
+fn other_error(message: &str) -> Box<dyn Error> {
+    Box::new(io::Error::other(message.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_ollama_auto_dj::{
+        analyze::Meter,
+        features::{
+            EnergySummary, HarmonicCompatibilitySummary, MixabilityBreakdown, MixabilitySummary,
+            MixabilityTier, PhraseRole, PhraseSection, PhraseStructureSummary, SpectralBalance,
+            TempoBand, TempoDescriptor, ValueSource, VocalDensityEstimate, VocalDensityLevel,
+        },
+    };
+
+    fn metadata(path: &str) -> TrackMeta {
+        TrackMeta {
+            file_path: path.to_owned(),
+            title: None,
+            artist: None,
+            album: None,
+            genre: None,
+            track_number: None,
+            year: None,
+            duration_secs: Some(120.0),
+            bpm: None,
+            key: None,
+            comment: None,
+        }
+    }
+
+    fn features(energy: f32) -> features::TrackFeatures {
+        features::TrackFeatures {
+            duration_secs: 120.0,
+            tempo: Some(TempoDescriptor {
+                bpm: 120.0,
+                confidence: 0.9,
+                band: TempoBand::from_bpm(120.0),
+                source: ValueSource::AudioAnalysis,
+            }),
+            meter: Some(Meter::FourFour),
+            meter_confidence: 0.9,
+            key: None,
+            energy: EnergySummary {
+                mean: energy,
+                peak: energy,
+                p10: 0.0,
+                p90: 0.8,
+                dynamic_range: 0.4,
+                onset_density: 0.2,
+                spectral_balance: SpectralBalance {
+                    low_mean: 0.4,
+                    mid_mean: 0.4,
+                    high_mean: 0.2,
+                    vocal_mean: 0.1,
+                },
+            },
+            vocal_density: VocalDensityEstimate {
+                score: 0.2,
+                level: VocalDensityLevel::Sparse,
+                active_fraction: 0.2,
+                intro_vocal_fraction: 0.1,
+                outro_vocal_fraction: 0.1,
+                confidence: 0.8,
+            },
+            mixability: MixabilitySummary {
+                score: 0.8,
+                tier: MixabilityTier::High,
+                breakdown: MixabilityBreakdown {
+                    beat_stability: 0.8,
+                    runway_score: 0.8,
+                    harmonic_clarity: 0.8,
+                    vocal_headroom: 0.8,
+                    structural_clarity: 0.8,
+                },
+            },
+            phrase_structure: PhraseStructureSummary {
+                total_bars: 60,
+                beats_per_bar: Some(4),
+                bar_duration_secs: Some(2.0),
+                dominant_phrase_bars: Some(8),
+                phrase_alignment_score: 0.9,
+                intro_bars: Some(8),
+                outro_bars: Some(8),
+                breakdown_count: 0,
+                drop_count: 0,
+                mix_in_secs: Some(0.0),
+                mix_out_secs: Some(80.0),
+                form_label: String::new(),
+                sections: vec![
+                    PhraseSection {
+                        role: PhraseRole::Intro,
+                        start_secs: 0.0,
+                        end_secs: 20.0,
+                        start_bar: None,
+                        end_bar: None,
+                        bar_count: None,
+                        mean_energy: energy,
+                        vocal_density: 0.1,
+                        confidence: 0.9,
+                    },
+                    PhraseSection {
+                        role: PhraseRole::Outro,
+                        start_secs: 80.0,
+                        end_secs: 120.0,
+                        start_bar: None,
+                        end_bar: None,
+                        bar_count: None,
+                        mean_energy: energy,
+                        vocal_density: 0.1,
+                        confidence: 0.9,
+                    },
+                ],
+            },
+            harmonic_compatibility: HarmonicCompatibilitySummary {
+                primary_key: None,
+                compatibility_confidence: 0.0,
+                candidates: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn cli_accepts_folder_and_optional_output_path() {
+        let default = parse_cli_args([OsString::from("music")].into_iter()).unwrap();
+        assert_eq!(default.music_folder, PathBuf::from("music"));
+        assert_eq!(default.output_path, PathBuf::from("mix.wav"));
+
+        let configured =
+            parse_cli_args([OsString::from("music"), OsString::from("session.wav")].into_iter())
+                .unwrap();
+        assert_eq!(configured.output_path, PathBuf::from("session.wav"));
+    }
+
+    #[test]
+    fn cli_rejects_missing_folder_and_extra_arguments() {
+        assert!(parse_cli_args(std::iter::empty()).is_err());
+        assert!(
+            parse_cli_args(
+                [
+                    OsString::from("music"),
+                    OsString::from("mix.wav"),
+                    OsString::from("extra"),
+                ]
+                .into_iter()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn structural_plan_starts_by_path_and_ranks_compatible_candidates() {
+        let tracks = vec![
+            metadata("/library/c.flac"),
+            metadata("/library/b.flac"),
+            metadata("/library/a.flac"),
+        ];
+        let descriptors = vec![features(0.9), features(0.5), features(0.5)];
+
+        let (track_indices, packets) = build_structural_plan(&tracks, &descriptors).unwrap();
+        assert_eq!(track_indices, [2, 1, 0]);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].current.file_path, "/library/a.flac");
+        assert_eq!(packets[0].candidate.file_path, "/library/b.flac");
+        assert_eq!(packets[1].current.file_path, "/library/b.flac");
+        assert_eq!(packets[1].candidate.file_path, "/library/c.flac");
+    }
+
+    #[test]
+    fn structural_plan_backtracks_and_can_leave_the_first_path_track_for_last() {
+        let tracks = vec![
+            metadata("/library/a.flac"),
+            metadata("/library/b.flac"),
+            metadata("/library/c.flac"),
+        ];
+        let mut a_features = features(0.5);
+        a_features.phrase_structure.mix_out_secs = None;
+        a_features
+            .phrase_structure
+            .sections
+            .retain(|section| section.role != PhraseRole::Outro);
+        let descriptors = vec![a_features, features(0.5), features(0.5)];
+
+        let (track_indices, packets) = build_structural_plan(&tracks, &descriptors).unwrap();
+        assert_eq!(track_indices, [1, 2, 0]);
+        assert_eq!(
+            packets
+                .iter()
+                .map(|packet| packet.candidate.file_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/library/c.flac", "/library/a.flac"]
+        );
+    }
 }
