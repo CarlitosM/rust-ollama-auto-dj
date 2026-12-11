@@ -264,6 +264,7 @@ pub fn build_mix_recipe_with_options(
         packet,
         decision.transition_type,
         f64::from(target_bars) * timing.bar_duration_secs,
+        timing.bar_duration_secs,
     );
 
     let out_vocal = local_vocal_density(current_features, window.outgoing, true);
@@ -545,9 +546,16 @@ fn select_transition_window(
     packet: &ClassifierFeaturePacket,
     transition_type: TransitionType,
     target_secs: f64,
+    minimum_blend_secs: f64,
 ) -> (usize, TransitionWindow) {
     let mut best_idx = 0usize;
-    let mut best_key = (0u8, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut best_key = (
+        0u8,
+        0u8,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
 
     for (idx, w) in packet.transition_windows.iter().enumerate() {
         let out_dur = w.outgoing.end_secs - w.outgoing.start_secs;
@@ -567,16 +575,32 @@ fn select_transition_window(
                 .unwrap_or(0.0);
             -(out_err + in_err)
         };
+        let one_bar_available = match transition_type {
+            TransitionType::EchoOut => out_dur >= minimum_blend_secs,
+            TransitionType::LongBlend | TransitionType::BassSwap => min_side >= minimum_blend_secs,
+        };
 
         let key = match transition_type {
             TransitionType::EchoOut => {
                 let fits = u8::from(out_dur + 0.1 >= target_secs);
-                (fits, cue_bonus, out_dur)
+                (
+                    fits,
+                    u8::from(one_bar_available),
+                    out_dur.min(target_secs),
+                    cue_bonus,
+                    out_dur,
+                )
             }
             TransitionType::LongBlend | TransitionType::BassSwap => {
                 let fits = u8::from(min_side + 0.25 >= target_secs);
                 let coverage = min_side.min(target_secs);
-                (fits, coverage, cue_bonus + min_side * 0.01)
+                (
+                    fits,
+                    u8::from(one_bar_available),
+                    coverage,
+                    cue_bonus + min_side * 0.01,
+                    min_side,
+                )
             }
         };
 
@@ -1237,6 +1261,48 @@ mod tests {
         let cand = track_features(Some(240.0), Some(Meter::FourFour), 0.1, 0.1, 0.1, vec![]);
         let recipe = build_mix_recipe(&packet, &curr, &cand, &decision).unwrap();
         assert!((recipe.incoming_tempo_ratio - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn echo_out_prefers_a_one_bar_window_over_a_cue_near_sub_bar_window() {
+        let short = TransitionWindow {
+            outgoing: TrackWindow {
+                start_secs: 120.0,
+                end_secs: 120.5,
+            },
+            incoming: TrackWindow {
+                start_secs: 0.0,
+                end_secs: 0.5,
+            },
+        };
+        let one_bar = TransitionWindow {
+            outgoing: TrackWindow {
+                start_secs: 100.0,
+                end_secs: 102.0,
+            },
+            incoming: TrackWindow {
+                start_secs: 20.0,
+                end_secs: 22.0,
+            },
+        };
+        let packet = base_packet(vec![short, one_bar]);
+        let current = track_features(Some(120.0), Some(Meter::FourFour), 0.1, 0.1, 0.1, vec![]);
+        let candidate = track_features(Some(120.0), Some(Meter::FourFour), 0.1, 0.1, 0.1, vec![]);
+        let decision = TransitionDecision {
+            transition_type: TransitionType::EchoOut,
+            controls: TransitionControls {
+                blend_bars: None,
+                bass_swap_position: None,
+                effect_amount: Some(0.7),
+            },
+            confidence: 0.9,
+        };
+
+        let recipe = build_mix_recipe(&packet, &current, &candidate, &decision).unwrap();
+
+        assert_eq!(recipe.window_index, 1);
+        assert!(recipe.duration_secs >= recipe.bar_duration_secs);
+        assert!(recipe.loop_plan.is_some());
     }
 
     #[test]

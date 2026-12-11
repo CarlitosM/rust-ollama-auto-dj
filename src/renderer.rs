@@ -991,6 +991,16 @@ mod tests {
     }
 
     fn write_test_wav(path: &Path, sample_rate: u32, seconds: f32, left: f32, right: f32) {
+        let frames = (sample_rate as f32 * seconds) as usize;
+        write_test_wav_with_sample(path, sample_rate, frames, |_| (left, right));
+    }
+
+    fn write_test_wav_with_sample(
+        path: &Path,
+        sample_rate: u32,
+        frames: usize,
+        mut sample_at: impl FnMut(usize) -> (f32, f32),
+    ) {
         let mut writer = hound::WavWriter::create(
             path,
             hound::WavSpec {
@@ -1001,8 +1011,8 @@ mod tests {
             },
         )
         .unwrap();
-        let frames = (sample_rate as f32 * seconds) as usize;
-        for _ in 0..frames {
+        for frame in 0..frames {
+            let (left, right) = sample_at(frame);
             writer.write_sample(test_float_to_i16(left)).unwrap();
             writer.write_sample(test_float_to_i16(right)).unwrap();
         }
@@ -1135,13 +1145,25 @@ mod tests {
     }
 
     #[test]
-    fn render_sequence_writes_stereo_pcm16_and_applies_adjacent_recipe() {
+    fn render_sequence_mixes_both_sources_and_resumes_after_the_overlap() {
         let dir = temp_dir();
         let first = dir.join("first.wav");
         let second = dir.join("second.wav");
         let output = dir.join("mix.wav");
         write_test_wav(&first, OUTPUT_SAMPLE_RATE, 3.0, 0.25, -0.25);
-        write_test_wav(&second, OUTPUT_SAMPLE_RATE, 3.0, -0.25, 0.25);
+        write_test_wav_with_sample(
+            &second,
+            OUTPUT_SAMPLE_RATE,
+            3 * OUTPUT_SAMPLE_RATE as usize,
+            |frame| {
+                let sample = if frame < OUTPUT_SAMPLE_RATE as usize {
+                    0.1
+                } else {
+                    0.4
+                };
+                (sample, sample)
+            },
+        );
 
         let summary =
             render_sequence(&[&first, &second], &[recipe()], &output).expect("render succeeds");
@@ -1152,13 +1174,15 @@ mod tests {
         assert_eq!(reader.spec().sample_rate, OUTPUT_SAMPLE_RATE);
         assert_eq!(reader.spec().bits_per_sample, 16);
         assert_eq!(reader.spec().sample_format, hound::SampleFormat::Int);
-        let first_frame: Vec<i16> = reader
-            .samples::<i16>()
-            .take(2)
-            .map(Result::unwrap)
-            .collect();
-        assert!(first_frame[0] > 0);
-        assert!(first_frame[1] < 0);
+        let samples: Vec<i16> = reader.samples::<i16>().map(Result::unwrap).collect();
+        let left_at = |seconds: f32| {
+            f32::from(samples[(seconds * OUTPUT_SAMPLE_RATE as f32) as usize * 2])
+                / f32::from(i16::MAX)
+        };
+        assert!((left_at(0.5) - 0.25).abs() < 0.01);
+        assert!((left_at(1.0) - 0.25).abs() < 0.01);
+        assert!((left_at(1.5) - 0.175).abs() < 0.02);
+        assert!((left_at(2.0) - 0.4).abs() < 0.01);
         assert_eq!(u64::from(reader.duration()), summary.frames_written);
 
         fs::remove_dir_all(dir).unwrap();

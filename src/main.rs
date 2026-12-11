@@ -90,6 +90,19 @@ async fn run_pipeline(options: CliOptions) -> Result<(), Box<dyn Error>> {
     for (position, &index) in plan.track_indices.iter().enumerate() {
         println!("  {}. {}", position + 1, display_track(&tracks[index]));
     }
+    for (index, recipe) in plan.recipes.iter().enumerate() {
+        let outgoing = &tracks[plan.track_indices[index]];
+        let incoming = &tracks[plan.track_indices[index + 1]];
+        println!(
+            "  Transition {} -> {}: {}",
+            display_track(outgoing),
+            display_track(incoming),
+            describe_transition(recipe),
+        );
+        if recipe.duration_secs + 1e-6 < recipe.bar_duration_secs {
+            println!("    Warning: overlap is shorter than one bar and may sound abrupt.");
+        }
+    }
 
     let ordered_paths: Vec<PathBuf> = plan
         .track_indices
@@ -104,6 +117,21 @@ async fn run_pipeline(options: CliOptions) -> Result<(), Box<dyn Error>> {
         rendered.output_path.display()
     );
     Ok(())
+}
+
+fn describe_transition(recipe: &transition_engine::MixRecipe) -> String {
+    format!(
+        "{:?}, {:.2}s ({:.2} bars); outgoing cue {:.2}s, window {:.2}-{:.2}s; incoming cue {:.2}s, window {:.2}-{:.2}s",
+        recipe.transition_type,
+        recipe.duration_secs,
+        recipe.duration_secs / recipe.bar_duration_secs,
+        recipe.outgoing_cue_secs,
+        recipe.window.outgoing.start_secs,
+        recipe.window.outgoing.end_secs,
+        recipe.incoming_cue_secs,
+        recipe.window.incoming.start_secs,
+        recipe.window.incoming.end_secs,
+    )
 }
 
 fn analyze_tracks(tracks: &[TrackMeta]) -> Result<Vec<features::TrackFeatures>, Box<dyn Error>> {
