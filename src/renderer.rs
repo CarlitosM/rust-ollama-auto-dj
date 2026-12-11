@@ -375,6 +375,13 @@ fn validate_recipe(
             reason: "transition windows must have positive duration".to_owned(),
         });
     }
+    if recipe.duration_secs <= 0.0 {
+        return Err(RendererError::InvalidRecipe {
+            index,
+            reason: "transition duration must be positive; direct cuts are not supported"
+                .to_owned(),
+        });
+    }
     if seconds_to_frame(recipe.outgoing_cue_secs, sample_rate)
         != seconds_to_frame(recipe.window.outgoing.start_secs, sample_rate)
         || seconds_to_frame(recipe.incoming_cue_secs, sample_rate)
@@ -1360,6 +1367,19 @@ mod tests {
         assert!(matches!(
             validate_recipe(
                 &invalid,
+                0,
+                3 * OUTPUT_SAMPLE_RATE as usize,
+                3 * OUTPUT_SAMPLE_RATE as usize,
+                OUTPUT_SAMPLE_RATE
+            ),
+            Err(RendererError::InvalidRecipe { .. })
+        ));
+
+        let mut direct_cut = recipe();
+        direct_cut.duration_secs = 0.0;
+        assert!(matches!(
+            validate_recipe(
+                &direct_cut,
                 0,
                 3 * OUTPUT_SAMPLE_RATE as usize,
                 3 * OUTPUT_SAMPLE_RATE as usize,

@@ -290,6 +290,16 @@ async fn build_renderable_plan(
                     &descriptors[next_index],
                     &decision,
                 )?;
+                println!(
+                    "  {:?}: {:.1}s over {} bar(s), outgoing {:.1}-{:.1}s, incoming {:.1}-{:.1}s",
+                    recipe.transition_type,
+                    recipe.duration_secs,
+                    recipe.blend_bars,
+                    recipe.window.outgoing.start_secs,
+                    recipe.window.outgoing.end_secs,
+                    recipe.window.incoming.start_secs,
+                    recipe.window.incoming.end_secs,
+                );
                 classified_edges.insert((current_index, next_index), recipe.clone());
                 recipe
             };

@@ -72,7 +72,6 @@ impl ClassifierConfig {
 pub enum TransitionType {
     LongBlend,
     BassSwap,
-    Cut,
     EchoOut,
 }
 
@@ -113,11 +112,6 @@ impl TransitionDecision {
             TransitionType::BassSwap => {
                 require_blend_bars(controls.blend_bars)?;
                 require_unit_interval(controls.bass_swap_position, "bass_swap_position")?;
-                require_absent(controls.effect_amount, "effect_amount")?;
-            }
-            TransitionType::Cut => {
-                require_absent(controls.blend_bars, "blend_bars")?;
-                require_absent(controls.bass_swap_position, "bass_swap_position")?;
                 require_absent(controls.effect_amount, "effect_amount")?;
             }
             TransitionType::EchoOut => {
@@ -190,14 +184,13 @@ fn build_questions() -> BTreeMap<String, Question> {
         (
             "transition_type".to_owned(),
             Question::choice(
-                "Choose the best transition style for the two tracks and proposed cue windows.",
+                "Choose an audible transition style for the two tracks and proposed cue windows. Do not choose a direct cut.",
                 [
                     ("long_blend", "A gradual, sustained overlap between tracks."),
                     (
                         "bass_swap",
                         "A gradual overlap with a deliberate low-frequency handoff.",
                     ),
-                    ("cut", "A direct, clean handoff with little or no overlap."),
                     (
                         "echo_out",
                         "An echo effect on the outgoing track before the handoff.",
@@ -355,7 +348,6 @@ fn decision_from_answers(
     let transition_type = match transition_name {
         "long_blend" => TransitionType::LongBlend,
         "bass_swap" => TransitionType::BassSwap,
-        "cut" => TransitionType::Cut,
         "echo_out" => TransitionType::EchoOut,
         unknown => {
             return Err(ClassifierError::InvalidDecision(format!(
@@ -379,11 +371,6 @@ fn decision_from_answers(
             )?),
             effect_amount: None,
         },
-        TransitionType::Cut => TransitionControls {
-            blend_bars: None,
-            bass_swap_position: None,
-            effect_amount: None,
-        },
         TransitionType::EchoOut => TransitionControls {
             blend_bars: None,
             bass_swap_position: None,
@@ -394,8 +381,8 @@ fn decision_from_answers(
             )?),
         },
     };
-    // Keep decision confidence anchored on transition_type so 1-question Cut
-    // and 3-question BassSwap remain directly comparable.
+    // Keep decision confidence anchored on transition_type so choices with
+    // different control counts remain directly comparable.
     let decision = TransitionDecision {
         transition_type,
         controls,
@@ -708,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn answer_mapping_builds_each_transition_with_valid_controls() {
+    fn answer_mapping_builds_only_audible_transitions() {
         let long_blend = decision_from_answers(&answers_for("long_blend")).unwrap();
         assert_eq!(long_blend.transition_type, TransitionType::LongBlend);
         assert_eq!(long_blend.controls.blend_bars, Some(8));
@@ -717,13 +704,14 @@ mod tests {
         assert_eq!(bass_swap.controls.blend_bars, Some(8));
         assert_eq!(bass_swap.controls.bass_swap_position, Some(0.5));
 
-        let cut = decision_from_answers(&answers_for("cut")).unwrap();
-        assert_eq!(cut.controls.blend_bars, None);
-        assert_eq!(cut.controls.effect_amount, None);
-
         let echo_out = decision_from_answers(&answers_for("echo_out")).unwrap();
         assert_eq!(echo_out.controls.effect_amount, Some(0.75));
         assert_eq!(echo_out.confidence, 0.9);
+
+        assert!(matches!(
+            decision_from_answers(&answers_for("cut")),
+            Err(ClassifierError::InvalidDecision(_))
+        ));
     }
 
     #[test]
@@ -735,7 +723,7 @@ mod tests {
             Err(ClassifierError::MissingAnswer(name)) if name == "blend_bars"
         ));
 
-        let mut wrong_type = answers_for("cut");
+        let mut wrong_type = answers_for("long_blend");
         wrong_type.insert("transition_type".to_owned(), score_answer(1.0));
         assert!(matches!(
             decision_from_answers(&wrong_type),
@@ -762,7 +750,7 @@ mod tests {
                 "transition_type": {
                     "type": "choice",
                     "choice": transition_type,
-                    "probabilities": {"long_blend": 0.9, "bass_swap": 0.05, "cut": 0.03, "echo_out": 0.02},
+                    "probabilities": {"long_blend": 0.9, "bass_swap": 0.05, "echo_out": 0.05},
                     "confidence": 0.9
                 },
                 "blend_bars": {
@@ -931,7 +919,7 @@ mod tests {
     #[test]
     fn transition_decision_validate_rejects_incompatible_and_out_of_bounds_controls() {
         let mut invalid_conf = TransitionDecision {
-            transition_type: TransitionType::Cut,
+            transition_type: TransitionType::LongBlend,
             controls: TransitionControls {
                 blend_bars: None,
                 bass_swap_position: None,
@@ -944,7 +932,7 @@ mod tests {
             Err(ClassifierError::InvalidDecision(_))
         ));
         invalid_conf.confidence = 0.8;
-        invalid_conf.controls.blend_bars = Some(4);
+        invalid_conf.controls.blend_bars = Some(17);
         assert!(matches!(
             invalid_conf.validate(),
             Err(ClassifierError::InvalidDecision(_))

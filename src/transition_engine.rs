@@ -496,7 +496,6 @@ fn resolve_timing(
 
 fn resolve_target_bars(decision: &TransitionDecision, options: &EngineOptions) -> u8 {
     match decision.transition_type {
-        TransitionType::Cut => 0,
         TransitionType::LongBlend | TransitionType::BassSwap => {
             let raw = decision.controls.blend_bars.unwrap_or(8);
             if options.quantize_to_phrases {
@@ -570,7 +569,6 @@ fn select_transition_window(
         };
 
         let key = match transition_type {
-            TransitionType::Cut => (1, cue_bonus, min_side),
             TransitionType::EchoOut => {
                 let fits = u8::from(out_dur + 0.1 >= target_secs);
                 (fits, cue_bonus, out_dur)
@@ -636,10 +634,6 @@ fn resolve_duration_and_loop(
     out_vocal: f32,
     in_vocal: f32,
 ) -> (u8, f64, Option<LoopPlan>) {
-    if decision.transition_type == TransitionType::Cut {
-        return (0, 0.0, None);
-    }
-
     let out_dur = window.outgoing.end_secs - window.outgoing.start_secs;
     let in_dur = window.incoming.end_secs - window.incoming.start_secs;
 
@@ -764,15 +758,6 @@ fn select_fade_spec(
     in_vocal: f32,
 ) -> FadeSpec {
     match decision.transition_type {
-        TransitionType::Cut => FadeSpec {
-            outgoing_curve: FadeCurve::HardCut,
-            incoming_curve: FadeCurve::HardCut,
-            outgoing_start_gain: 1.0,
-            outgoing_end_gain: 0.0,
-            incoming_start_gain: 1.0,
-            incoming_end_gain: 1.0,
-            overlap_ratio: 0.0,
-        },
         TransitionType::EchoOut => {
             let hard_incoming = packet.candidate.energy_mean >= 0.55;
             FadeSpec {
@@ -844,11 +829,6 @@ fn select_eq_automation(
     let in_high_start = if bright_highs { 0.65 } else { 0.75 };
 
     match decision.transition_type {
-        TransitionType::Cut => EqAutomation {
-            outgoing: flat_unity_eq(),
-            incoming: flat_unity_eq(),
-            bass_swap_at: None,
-        },
         TransitionType::EchoOut => EqAutomation {
             outgoing: DeckEqAutomation {
                 low: vec![pt(0.0, 1.0), pt(0.35, 0.0), pt(1.0, 0.0)],
@@ -944,15 +924,6 @@ fn select_effects(
     let energy_drop = packet.current.energy_mean - packet.candidate.energy_mean > 0.20;
 
     match decision.transition_type {
-        TransitionType::Cut => EffectsAutomation {
-            echo: None,
-            filter: None,
-            drop_cut: Some(DropCutSpec {
-                cut_at: 0.0,
-                pre_cut_echo: false,
-                pre_cut_filter: false,
-            }),
-        },
         TransitionType::EchoOut => {
             let amount = decision
                 .controls
@@ -1193,11 +1164,11 @@ mod tests {
 
         // Invalid decision
         let bad_decision = TransitionDecision {
-            transition_type: TransitionType::Cut,
+            transition_type: TransitionType::LongBlend,
             controls: TransitionControls {
                 blend_bars: Some(4),
                 bass_swap_position: None,
-                effect_amount: None,
+                effect_amount: Some(0.5),
             },
             confidence: 0.8,
         };
@@ -1418,26 +1389,10 @@ mod tests {
     }
 
     #[test]
-    fn cut_and_echo_out_produce_expected_effects_and_fades() {
+    fn echo_out_produces_an_audible_effect_transition() {
         let packet = base_packet(vec![long_window()]);
         let curr = track_features(Some(126.0), Some(Meter::FourFour), 0.2, 0.1, 0.2, vec![]);
         let cand = track_features(Some(126.0), Some(Meter::FourFour), 0.2, 0.1, 0.2, vec![]);
-
-        let cut = TransitionDecision {
-            transition_type: TransitionType::Cut,
-            controls: TransitionControls {
-                blend_bars: None,
-                bass_swap_position: None,
-                effect_amount: None,
-            },
-            confidence: 0.95,
-        };
-        let cut_recipe = build_mix_recipe(&packet, &curr, &cand, &cut).unwrap();
-        assert_eq!(cut_recipe.blend_bars, 0);
-        assert_eq!(cut_recipe.fade.outgoing_curve, FadeCurve::HardCut);
-        assert!(cut_recipe.effects.drop_cut.is_some());
-        assert_eq!(cut_recipe.effects.echo, None);
-        assert_eq!(cut_recipe.effects.filter, None);
 
         let echo = TransitionDecision {
             transition_type: TransitionType::EchoOut,
@@ -1451,6 +1406,7 @@ mod tests {
         let echo_recipe = build_mix_recipe(&packet, &curr, &cand, &echo).unwrap();
         assert_eq!(echo_recipe.fade.outgoing_curve, FadeCurve::Exponential);
         assert_eq!(echo_recipe.blend_bars, 4);
+        assert!(echo_recipe.duration_secs > 0.0);
         assert_eq!(echo_recipe.eq.outgoing.low[1], pt(0.35, 0.0));
         let echo_spec = echo_recipe.effects.echo.expect("echo spec");
         assert_eq!(echo_spec.beat_division, EchoDivision::ThreeEighths);
