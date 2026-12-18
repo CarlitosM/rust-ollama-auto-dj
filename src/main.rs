@@ -91,16 +91,24 @@ async fn run_pipeline(options: CliOptions) -> Result<(), Box<dyn Error>> {
         println!("  {}. {}", position + 1, display_track(&tracks[index]));
     }
     for (index, recipe) in plan.recipes.iter().enumerate() {
-        let outgoing = &tracks[plan.track_indices[index]];
-        let incoming = &tracks[plan.track_indices[index + 1]];
+        let outgoing_index = plan.track_indices[index];
+        let incoming_index = plan.track_indices[index + 1];
+        let outgoing = &tracks[outgoing_index];
+        let incoming = &tracks[incoming_index];
+        let outgoing_features = &descriptors[outgoing_index];
+        let incoming_features = &descriptors[incoming_index];
+        let (description, quiet_window) =
+            describe_transition(recipe, outgoing_features, incoming_features);
         println!(
             "  Transition {} -> {}: {}",
             display_track(outgoing),
             display_track(incoming),
-            describe_transition(recipe),
+            description,
         );
-        if recipe.duration_secs + 1e-6 < recipe.bar_duration_secs {
-            println!("    Warning: overlap is shorter than one bar and may sound abrupt.");
+        if quiet_window {
+            println!(
+                "    Warning: selected phrase window is quiet relative to its track average; the blend may be subtle."
+            );
         }
     }
 
@@ -119,18 +127,39 @@ async fn run_pipeline(options: CliOptions) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn describe_transition(recipe: &transition_engine::MixRecipe) -> String {
-    format!(
-        "{:?}, {:.2}s ({:.2} bars); outgoing cue {:.2}s, window {:.2}-{:.2}s; incoming cue {:.2}s, window {:.2}-{:.2}s",
-        recipe.transition_type,
-        recipe.duration_secs,
-        recipe.duration_secs / recipe.bar_duration_secs,
-        recipe.outgoing_cue_secs,
-        recipe.window.outgoing.start_secs,
-        recipe.window.outgoing.end_secs,
-        recipe.incoming_cue_secs,
-        recipe.window.incoming.start_secs,
-        recipe.window.incoming.end_secs,
+fn describe_transition(
+    recipe: &transition_engine::MixRecipe,
+    outgoing_features: &features::TrackFeatures,
+    incoming_features: &features::TrackFeatures,
+) -> (String, bool) {
+    let outgoing_activity =
+        planner::window_activity_ratio(outgoing_features, recipe.window.outgoing);
+    let incoming_activity =
+        planner::window_activity_ratio(incoming_features, recipe.window.incoming);
+    let activity_label = |activity: Option<f32>| {
+        activity
+            .map(|ratio| format!("{:.0}% avg", ratio * 100.0))
+            .unwrap_or_else(|| "unavailable".to_owned())
+    };
+    let quiet_window = outgoing_activity.is_some_and(|ratio| ratio < 0.5)
+        || incoming_activity.is_some_and(|ratio| ratio < 0.5);
+
+    (
+        format!(
+            "{:?}, {:.2}s ({:.2} bars); outgoing cue {:.2}s, window {:.2}-{:.2}s ({}); incoming cue {:.2}s, window {:.2}-{:.2}s ({})",
+            recipe.transition_type,
+            recipe.duration_secs,
+            recipe.duration_secs / recipe.bar_duration_secs,
+            recipe.outgoing_cue_secs,
+            recipe.window.outgoing.start_secs,
+            recipe.window.outgoing.end_secs,
+            activity_label(outgoing_activity),
+            recipe.incoming_cue_secs,
+            recipe.window.incoming.start_secs,
+            recipe.window.incoming.end_secs,
+            activity_label(incoming_activity),
+        ),
+        quiet_window,
     )
 }
 

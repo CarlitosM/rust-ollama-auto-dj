@@ -1165,8 +1165,11 @@ mod tests {
             },
         );
 
+        let mut short_blend = recipe();
+        short_blend.fade.incoming_start_gain = 0.20;
+        short_blend.eq.incoming = flat_eq(0.25);
         let summary =
-            render_sequence(&[&first, &second], &[recipe()], &output).expect("render succeeds");
+            render_sequence(&[&first, &second], &[short_blend], &output).expect("render succeeds");
         assert_eq!(summary.frames_written, 4 * u64::from(OUTPUT_SAMPLE_RATE));
 
         let mut reader = hound::WavReader::open(&output).unwrap();
@@ -1180,8 +1183,8 @@ mod tests {
                 / f32::from(i16::MAX)
         };
         assert!((left_at(0.5) - 0.25).abs() < 0.01);
-        assert!((left_at(1.0) - 0.25).abs() < 0.01);
-        assert!((left_at(1.5) - 0.175).abs() < 0.02);
+        assert!((left_at(1.0) - 0.255).abs() < 0.01);
+        assert!((left_at(1.5) - 0.14).abs() < 0.02);
         assert!((left_at(2.0) - 0.4).abs() < 0.01);
         assert_eq!(u64::from(reader.duration()), summary.frames_written);
 

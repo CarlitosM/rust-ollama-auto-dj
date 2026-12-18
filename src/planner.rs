@@ -14,6 +14,8 @@ const TEMPO_WEIGHT: f32 = 0.40;
 const HARMONIC_WEIGHT: f32 = 0.30;
 const ENERGY_WEIGHT: f32 = 0.20;
 const MIXABILITY_WEIGHT: f32 = 0.10;
+const MAX_CUE_SHIFT_BARS: f64 = 16.0;
+const OUTGOING_ALTERNATIVE_BARS: [u8; 5] = [1, 2, 4, 8, 16];
 
 /// A library track paired with its already-computed descriptors.
 #[derive(Debug, Clone, Copy)]
@@ -231,7 +233,50 @@ fn transition_windows(outgoing: &TrackFeatures, incoming: &TrackFeatures) -> Vec
             });
         }
     }
+    windows.sort_by(|a, b| {
+        let activity = |window: &TransitionWindow| {
+            window_activity_ratio(outgoing, window.outgoing)
+                .unwrap_or(1.0)
+                .min(window_activity_ratio(incoming, window.incoming).unwrap_or(1.0))
+        };
+        activity(b).total_cmp(&activity(a))
+    });
     windows
+}
+
+/// Estimate a window's phrase-section energy relative to the track average.
+pub fn window_activity_ratio(features: &TrackFeatures, window: TrackWindow) -> Option<f32> {
+    if !window.start_secs.is_finite()
+        || !window.end_secs.is_finite()
+        || window.end_secs <= window.start_secs
+    {
+        return None;
+    }
+
+    let track_mean = features.energy.mean;
+    if !track_mean.is_finite() || track_mean <= f32::EPSILON {
+        return None;
+    }
+
+    let mut weighted_energy = 0.0f64;
+    let mut covered_secs = 0.0f64;
+    for section in &features.phrase_structure.sections {
+        if !section.mean_energy.is_finite() || section.end_secs <= section.start_secs {
+            continue;
+        }
+        let overlap_start = window.start_secs.max(section.start_secs);
+        let overlap_end = window.end_secs.min(section.end_secs);
+        if overlap_end > overlap_start {
+            let overlap_secs = overlap_end - overlap_start;
+            weighted_energy += f64::from(section.mean_energy.max(0.0)) * overlap_secs;
+            covered_secs += overlap_secs;
+        }
+    }
+    if covered_secs <= 0.0 {
+        return None;
+    }
+
+    Some(((weighted_energy / covered_secs) as f32 / track_mean).clamp(0.0, 2.0))
 }
 
 fn cue_windows(features: &TrackFeatures, role: PhraseRole, outgoing: bool) -> Vec<TrackWindow> {
@@ -252,8 +297,7 @@ fn cue_windows(features: &TrackFeatures, role: PhraseRole, outgoing: bool) -> Ve
         .sections
         .iter()
         .filter(|section| {
-            section.role == role
-                && section.start_secs.is_finite()
+            section.start_secs.is_finite()
                 && section.end_secs.is_finite()
                 && section.start_secs >= 0.0
                 && section.end_secs <= duration
@@ -265,7 +309,9 @@ fn cue_windows(features: &TrackFeatures, role: PhraseRole, outgoing: bool) -> Ve
     if let Some(cue) = cue {
         let matching_sections: Vec<_> = sections
             .iter()
-            .filter(|section| section.start_secs <= cue && cue < section.end_secs)
+            .filter(|section| {
+                section.role == role && section.start_secs <= cue && cue < section.end_secs
+            })
             .collect();
         if matching_sections.is_empty() && outgoing {
             windows.push(TrackWindow {
@@ -280,11 +326,51 @@ fn cue_windows(features: &TrackFeatures, role: PhraseRole, outgoing: bool) -> Ve
                 });
             }
         }
+
+        if let Some(bar_duration) = features
+            .phrase_structure
+            .bar_duration_secs
+            .filter(|bar| bar.is_finite() && *bar > 0.0)
+        {
+            let max_shift_secs = bar_duration * MAX_CUE_SHIFT_BARS;
+            for section in sections
+                .iter()
+                .filter(|section| section.role == PhraseRole::Main)
+            {
+                if outgoing {
+                    let cue_after_section = cue - section.end_secs;
+                    if cue_after_section >= 0.0 && cue_after_section <= max_shift_secs {
+                        for bars in OUTGOING_ALTERNATIVE_BARS {
+                            let start_secs = section.end_secs - bar_duration * f64::from(bars);
+                            if start_secs >= section.start_secs && start_secs < section.end_secs {
+                                windows.push(TrackWindow {
+                                    start_secs,
+                                    end_secs: section.end_secs,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    let cue_to_section = section.start_secs - cue;
+                    if cue_to_section >= 0.0 && cue_to_section <= max_shift_secs {
+                        windows.push(TrackWindow {
+                            start_secs: section.start_secs,
+                            end_secs: section.end_secs,
+                        });
+                    }
+                }
+            }
+        }
     } else {
-        windows.extend(sections.iter().map(|section| TrackWindow {
-            start_secs: section.start_secs,
-            end_secs: section.end_secs,
-        }));
+        windows.extend(
+            sections
+                .iter()
+                .filter(|section| section.role == role)
+                .map(|section| TrackWindow {
+                    start_secs: section.start_secs,
+                    end_secs: section.end_secs,
+                }),
+        );
     }
 
     windows.sort_by(|a, b| {
@@ -566,6 +652,56 @@ mod tests {
 
         incoming.phrase_structure.sections.clear();
         assert!(transition_windows(&outgoing, &incoming).is_empty());
+    }
+
+    #[test]
+    fn windows_include_active_adjacent_main_phrases_and_rank_them_first() {
+        let mut outgoing = features(None, None, 0.5, 0.3, 0.8, Some((0.0, 80.0)));
+        let mut outgoing_main = phrase(PhraseRole::Main, 16.0, 80.0);
+        outgoing_main.mean_energy = 0.8;
+        let mut quiet_outro = phrase(PhraseRole::Outro, 80.0, 120.0);
+        quiet_outro.mean_energy = 0.05;
+        outgoing.phrase_structure.sections = vec![outgoing_main, quiet_outro];
+
+        let mut incoming = features(None, None, 0.5, 0.3, 0.8, Some((0.0, 80.0)));
+        let mut quiet_intro = phrase(PhraseRole::Intro, 0.0, 16.0);
+        quiet_intro.mean_energy = 0.05;
+        let mut incoming_main = phrase(PhraseRole::Main, 16.0, 120.0);
+        incoming_main.mean_energy = 0.8;
+        incoming.phrase_structure.sections = vec![quiet_intro, incoming_main];
+
+        let windows = transition_windows(&outgoing, &incoming);
+        let active_pair = TransitionWindow {
+            outgoing: TrackWindow {
+                start_secs: 76.0,
+                end_secs: 80.0,
+            },
+            incoming: TrackWindow {
+                start_secs: 16.0,
+                end_secs: 120.0,
+            },
+        };
+        let quiet_pair = TransitionWindow {
+            outgoing: TrackWindow {
+                start_secs: 80.0,
+                end_secs: 120.0,
+            },
+            incoming: TrackWindow {
+                start_secs: 0.0,
+                end_secs: 16.0,
+            },
+        };
+
+        assert!(windows.contains(&active_pair));
+        assert!(windows.contains(&quiet_pair));
+        assert!(
+            windows.iter().position(|window| *window == active_pair)
+                < windows.iter().position(|window| *window == quiet_pair)
+        );
+        assert!(
+            window_activity_ratio(&outgoing, active_pair.outgoing)
+                > window_activity_ratio(&outgoing, quiet_pair.outgoing)
+        );
     }
 
     #[test]

@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::classifier::{ClassifierError, TransitionDecision, TransitionType};
 use crate::features::{PhraseRole, TrackFeatures};
-use crate::planner::{ClassifierFeaturePacket, TrackFeaturePacket, TrackWindow, TransitionWindow};
+use crate::planner::{
+    ClassifierFeaturePacket, TrackFeaturePacket, TrackWindow, TransitionWindow,
+    window_activity_ratio,
+};
 
 const DEFAULT_BEATS_PER_BAR: u8 = 4;
 const DEFAULT_FALLBACK_BPM: f32 = 120.0;
@@ -265,6 +268,8 @@ pub fn build_mix_recipe_with_options(
         decision.transition_type,
         f64::from(target_bars) * timing.bar_duration_secs,
         timing.bar_duration_secs,
+        current_features,
+        candidate_features,
     );
 
     let out_vocal = local_vocal_density(current_features, window.outgoing, true);
@@ -547,11 +552,13 @@ fn select_transition_window(
     transition_type: TransitionType,
     target_secs: f64,
     minimum_blend_secs: f64,
+    current_features: &TrackFeatures,
+    candidate_features: &TrackFeatures,
 ) -> (usize, TransitionWindow) {
     let mut best_idx = 0usize;
     let mut best_key = (
-        0u8,
-        0u8,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
         f64::NEG_INFINITY,
@@ -579,27 +586,32 @@ fn select_transition_window(
             TransitionType::EchoOut => out_dur >= minimum_blend_secs,
             TransitionType::LongBlend | TransitionType::BassSwap => min_side >= minimum_blend_secs,
         };
+        let activity_score = f64::from(
+            window_activity_ratio(current_features, w.outgoing)
+                .unwrap_or(1.0)
+                .min(window_activity_ratio(candidate_features, w.incoming).unwrap_or(1.0)),
+        );
 
         let key = match transition_type {
             TransitionType::EchoOut => {
                 let fits = u8::from(out_dur + 0.1 >= target_secs);
                 (
-                    fits,
-                    u8::from(one_bar_available),
-                    out_dur.min(target_secs),
-                    cue_bonus,
+                    f64::from(fits),
+                    f64::from(u8::from(one_bar_available)),
+                    activity_score,
                     out_dur,
+                    cue_bonus,
                 )
             }
             TransitionType::LongBlend | TransitionType::BassSwap => {
                 let fits = u8::from(min_side + 0.25 >= target_secs);
                 let coverage = min_side.min(target_secs);
                 (
-                    fits,
-                    u8::from(one_bar_available),
+                    f64::from(u8::from(one_bar_available)),
+                    activity_score,
+                    f64::from(fits),
                     coverage,
-                    cue_bonus + min_side * 0.01,
-                    min_side,
+                    cue_bonus,
                 )
             }
         };
@@ -811,7 +823,7 @@ fn select_fade_spec(
                 incoming_curve,
                 outgoing_start_gain: 1.0,
                 outgoing_end_gain: 0.0,
-                incoming_start_gain: 0.0,
+                incoming_start_gain: 0.20,
                 incoming_end_gain: 1.0,
                 overlap_ratio: 1.0,
             }
@@ -863,7 +875,7 @@ fn select_eq_automation(
             bass_swap_at: None,
         },
         TransitionType::LongBlend => {
-            let (out_mid, in_mid) = complementary_mid_eq(vocal_clash);
+            let (out_mid, in_mid) = long_blend_mid_eq(vocal_clash);
             EqAutomation {
                 outgoing: DeckEqAutomation {
                     low: vec![pt(0.0, 1.0), pt(0.42, 0.85), pt(0.58, 0.0), pt(1.0, 0.0)],
@@ -871,7 +883,7 @@ fn select_eq_automation(
                     high: vec![pt(0.0, 1.0), pt(0.65, 0.55), pt(1.0, 0.0)],
                 },
                 incoming: DeckEqAutomation {
-                    low: vec![pt(0.0, 0.0), pt(0.42, 0.0), pt(0.58, 1.0), pt(1.0, 1.0)],
+                    low: vec![pt(0.0, 0.25), pt(0.35, 0.55), pt(0.55, 1.0), pt(1.0, 1.0)],
                     mid: in_mid,
                     high: vec![pt(0.0, in_high_start), pt(0.50, 0.90), pt(1.0, 1.0)],
                 },
@@ -924,6 +936,20 @@ fn complementary_mid_eq(vocal_clash: bool) -> (Vec<EqPoint>, Vec<EqPoint>) {
         (
             vec![pt(0.0, 1.0), pt(0.50, 0.65), pt(1.0, 0.0)],
             vec![pt(0.0, 0.40), pt(0.50, 0.75), pt(1.0, 1.0)],
+        )
+    }
+}
+
+fn long_blend_mid_eq(vocal_clash: bool) -> (Vec<EqPoint>, Vec<EqPoint>) {
+    if vocal_clash {
+        (
+            vec![pt(0.0, 1.0), pt(0.40, 0.45), pt(0.75, 0.20), pt(1.0, 0.0)],
+            vec![pt(0.0, 0.50), pt(0.40, 0.70), pt(0.75, 0.92), pt(1.0, 1.0)],
+        )
+    } else {
+        (
+            vec![pt(0.0, 1.0), pt(0.50, 0.60), pt(1.0, 0.0)],
+            vec![pt(0.0, 0.65), pt(0.50, 0.90), pt(1.0, 1.0)],
         )
     }
 }
@@ -1303,6 +1329,172 @@ mod tests {
         assert_eq!(recipe.window_index, 1);
         assert!(recipe.duration_secs >= recipe.bar_duration_secs);
         assert!(recipe.loop_plan.is_some());
+        assert!(window_activity_ratio(&current, one_bar.outgoing).is_none());
+    }
+
+    #[test]
+    fn echo_out_prefers_the_more_active_window_after_fit_and_one_bar_checks() {
+        let quiet_cue_near = TransitionWindow {
+            outgoing: TrackWindow {
+                start_secs: 120.0,
+                end_secs: 152.0,
+            },
+            incoming: TrackWindow {
+                start_secs: 0.0,
+                end_secs: 32.0,
+            },
+        };
+        let active_farther = TransitionWindow {
+            outgoing: TrackWindow {
+                start_secs: 112.0,
+                end_secs: 120.0,
+            },
+            incoming: TrackWindow {
+                start_secs: 16.0,
+                end_secs: 24.0,
+            },
+        };
+        let packet = base_packet(vec![quiet_cue_near, active_farther]);
+        let section = |role, start_secs, end_secs, mean_energy| PhraseSection {
+            role,
+            start_secs,
+            end_secs,
+            start_bar: None,
+            end_bar: None,
+            bar_count: None,
+            mean_energy,
+            vocal_density: 0.1,
+            confidence: 0.9,
+        };
+        let current = track_features(
+            Some(120.0),
+            Some(Meter::FourFour),
+            0.1,
+            0.1,
+            0.1,
+            vec![
+                section(PhraseRole::Main, 16.0, 120.0, 0.8),
+                section(PhraseRole::Outro, 120.0, 152.0, 0.05),
+            ],
+        );
+        let candidate = track_features(
+            Some(120.0),
+            Some(Meter::FourFour),
+            0.1,
+            0.1,
+            0.1,
+            vec![
+                section(PhraseRole::Intro, 0.0, 16.0, 0.05),
+                section(PhraseRole::Main, 16.0, 152.0, 0.8),
+            ],
+        );
+        let decision = TransitionDecision {
+            transition_type: TransitionType::EchoOut,
+            controls: TransitionControls {
+                blend_bars: None,
+                bass_swap_position: None,
+                effect_amount: Some(0.7),
+            },
+            confidence: 0.9,
+        };
+
+        assert!(
+            window_activity_ratio(&current, active_farther.outgoing)
+                > window_activity_ratio(&current, quiet_cue_near.outgoing)
+        );
+        let recipe = build_mix_recipe(&packet, &current, &candidate, &decision).unwrap();
+
+        assert_eq!(recipe.window_index, 1);
+        assert_eq!(recipe.window, active_farther);
+        assert_eq!(recipe.duration_secs, 8.0);
+        assert!(recipe.duration_secs > 0.0);
+        assert_eq!(recipe.loop_plan, None);
+    }
+
+    #[test]
+    fn long_blend_prefers_active_phrase_windows_and_introduces_the_incoming_deck_early() {
+        let windows = vec![
+            TransitionWindow {
+                outgoing: TrackWindow {
+                    start_secs: 120.0,
+                    end_secs: 152.0,
+                },
+                incoming: TrackWindow {
+                    start_secs: 0.0,
+                    end_secs: 16.0,
+                },
+            },
+            TransitionWindow {
+                outgoing: TrackWindow {
+                    start_secs: 116.0,
+                    end_secs: 120.0,
+                },
+                incoming: TrackWindow {
+                    start_secs: 16.0,
+                    end_secs: 48.0,
+                },
+            },
+        ];
+        let packet = base_packet(windows);
+
+        let mut active_main = PhraseSection {
+            role: PhraseRole::Main,
+            start_secs: 16.0,
+            end_secs: 120.0,
+            start_bar: None,
+            end_bar: None,
+            bar_count: None,
+            mean_energy: 0.8,
+            vocal_density: 0.1,
+            confidence: 0.9,
+        };
+        let mut quiet_outro = active_main;
+        quiet_outro.role = PhraseRole::Outro;
+        quiet_outro.start_secs = 120.0;
+        quiet_outro.end_secs = 152.0;
+        quiet_outro.mean_energy = 0.05;
+        let current = track_features(
+            Some(120.0),
+            Some(Meter::FourFour),
+            0.1,
+            0.1,
+            0.1,
+            vec![active_main, quiet_outro],
+        );
+
+        let mut quiet_intro = active_main;
+        quiet_intro.role = PhraseRole::Intro;
+        quiet_intro.start_secs = 0.0;
+        quiet_intro.end_secs = 16.0;
+        quiet_intro.mean_energy = 0.05;
+        active_main.end_secs = 48.0;
+        let candidate = track_features(
+            Some(120.0),
+            Some(Meter::FourFour),
+            0.1,
+            0.1,
+            0.1,
+            vec![quiet_intro, active_main],
+        );
+        let decision = TransitionDecision {
+            transition_type: TransitionType::LongBlend,
+            controls: TransitionControls {
+                blend_bars: Some(2),
+                bass_swap_position: None,
+                effect_amount: None,
+            },
+            confidence: 0.9,
+        };
+
+        let recipe = build_mix_recipe(&packet, &current, &candidate, &decision).unwrap();
+
+        assert_eq!(recipe.window_index, 1);
+        assert_eq!(recipe.outgoing_cue_secs, 116.0);
+        assert_eq!(recipe.incoming_cue_secs, 16.0);
+        assert_eq!(recipe.blend_bars, 2);
+        assert_eq!(recipe.fade.incoming_start_gain, 0.20);
+        assert_eq!(recipe.eq.incoming.low[0].level, 0.25);
+        assert!(recipe.eq.incoming.mid[0].level > 0.4);
     }
 
     #[test]
@@ -1391,6 +1583,8 @@ mod tests {
             build_mix_recipe(&packet, &curr_clean_outro, &cand_clean_intro, &long_blend).unwrap();
         assert_eq!(clean_recipe.fade.outgoing_curve, FadeCurve::EqualPower);
         assert_eq!(clean_recipe.fade.incoming_curve, FadeCurve::EqualPower);
+        assert_eq!(clean_recipe.fade.incoming_start_gain, 0.20);
+        assert_eq!(clean_recipe.eq.incoming.low[0].level, 0.25);
         assert_eq!(clean_recipe.effects.filter, None);
 
         // Now both outro and intro have heavy vocals -> SCurve + mid-scoop EQ
