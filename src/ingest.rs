@@ -58,13 +58,48 @@ impl std::fmt::Display for IngestError {
 impl std::error::Error for IngestError {}
 
 // ---------------------------------------------------------------------------
+// Progress reporting
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestLevel {
+    Info,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestEvent {
+    pub level: IngestLevel,
+    pub message: String,
+}
+
+impl IngestEvent {
+    fn info(message: impl Into<String>) -> Self {
+        Self {
+            level: IngestLevel::Info,
+            message: message.into(),
+        }
+    }
+
+    fn warning(message: impl Into<String>) -> Self {
+        Self {
+            level: IngestLevel::Warning,
+            message: message.into(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Audio file discovery
 // ---------------------------------------------------------------------------
 
 const AUDIO_EXTENSIONS: &[&str] = &["mp3", "flac", "ogg", "wav", "aac", "m4a"];
 
 /// Recursively discover audio files under `dir`, skipping hidden directories.
-fn discover_audio_files(dir: &Path) -> Result<Vec<PathBuf>, IngestError> {
+fn discover_audio_files(
+    dir: &Path,
+    report: &mut dyn FnMut(IngestEvent),
+) -> Result<Vec<PathBuf>, IngestError> {
     let metadata = std::fs::metadata(dir)?;
     if !metadata.is_dir() {
         return Err(IngestError::Io(std::io::Error::new(
@@ -74,18 +109,26 @@ fn discover_audio_files(dir: &Path) -> Result<Vec<PathBuf>, IngestError> {
     }
 
     let mut results = Vec::new();
-    walk_dir(dir, &mut results, true)?;
+    walk_dir(dir, &mut results, true, report)?;
     Ok(results)
 }
 
-fn walk_dir(dir: &Path, results: &mut Vec<PathBuf>, is_root: bool) -> Result<(), IngestError> {
+fn walk_dir(
+    dir: &Path,
+    results: &mut Vec<PathBuf>,
+    is_root: bool,
+    report: &mut dyn FnMut(IngestEvent),
+) -> Result<(), IngestError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
             if is_root {
                 return Err(IngestError::Io(e));
             }
-            eprintln!("Warning: cannot read {}: {e}", dir.display());
+            report(IngestEvent::warning(format!(
+                "cannot read {}: {e}",
+                dir.display()
+            )));
             return Ok(());
         }
     };
@@ -94,7 +137,10 @@ fn walk_dir(dir: &Path, results: &mut Vec<PathBuf>, is_root: bool) -> Result<(),
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                eprintln!("Warning: cannot read an entry in {}: {e}", dir.display());
+                report(IngestEvent::warning(format!(
+                    "cannot read an entry in {}: {e}",
+                    dir.display()
+                )));
                 continue;
             }
         };
@@ -103,7 +149,10 @@ fn walk_dir(dir: &Path, results: &mut Vec<PathBuf>, is_root: bool) -> Result<(),
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
             Err(e) => {
-                eprintln!("Warning: cannot inspect {}: {e}", path.display());
+                report(IngestEvent::warning(format!(
+                    "cannot inspect {}: {e}",
+                    path.display()
+                )));
                 continue;
             }
         };
@@ -117,7 +166,7 @@ fn walk_dir(dir: &Path, results: &mut Vec<PathBuf>, is_root: bool) -> Result<(),
         if file_type.is_dir() {
             // Skip hidden directories
             if !entry.file_name().to_string_lossy().starts_with('.') {
-                walk_dir(&path, results, false)?;
+                walk_dir(&path, results, false, report)?;
             }
         } else if file_type.is_file() && is_audio_file(&path) {
             results.push(path);
@@ -148,12 +197,15 @@ fn parse_bpm(value: &str) -> Option<f64> {
 }
 
 /// Extract metadata from a single audio file using lofty.
-/// Returns `None` if the file cannot be read or parsed (with a warning printed).
-fn extract_metadata(path: &Path) -> Option<TrackMeta> {
+/// Returns `None` if the file cannot be read or parsed, reporting warnings through `report`.
+fn extract_metadata(path: &Path, report: &mut dyn FnMut(IngestEvent)) -> Option<TrackMeta> {
     let canonical = match std::fs::canonicalize(path) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("Warning: cannot canonicalize {}: {e}", path.display());
+            report(IngestEvent::warning(format!(
+                "cannot canonicalize {}: {e}",
+                path.display()
+            )));
             return None;
         }
     };
@@ -163,10 +215,10 @@ fn extract_metadata(path: &Path) -> Option<TrackMeta> {
     {
         Ok(f) => f,
         Err(e) => {
-            eprintln!(
-                "Warning: cannot read tags from {}: {e}",
+            report(IngestEvent::warning(format!(
+                "cannot read tags from {}: {e}",
                 canonical.display()
-            );
+            )));
             return None;
         }
     };
@@ -182,11 +234,11 @@ fn extract_metadata(path: &Path) -> Option<TrackMeta> {
             Some(value) => match parse_bpm(value) {
                 Some(bpm) => Some(bpm),
                 None => {
-                    eprintln!(
-                        "Warning: ignoring invalid BPM tag {:?} in {}",
+                    report(IngestEvent::warning(format!(
+                        "ignoring invalid BPM tag {:?} in {}",
                         value,
                         canonical.display()
-                    );
+                    )));
                     None
                 }
             },
@@ -317,16 +369,26 @@ fn persist_tracks(conn: &mut Connection, tracks: &[TrackMeta]) -> rusqlite::Resu
 /// Scan `music_dir` for audio files, extract metadata, and persist to SQLite.
 /// Returns the full list of successfully ingested tracks.
 pub fn ingest_folder(music_dir: &Path) -> Result<Vec<TrackMeta>, IngestError> {
-    let files = discover_audio_files(music_dir)?;
-    println!(
+    ingest_folder_with_reporter(music_dir, &mut |event| match event.level {
+        IngestLevel::Info => println!("{}", event.message),
+        IngestLevel::Warning => eprintln!("Warning: {}", event.message),
+    })
+}
+
+pub fn ingest_folder_with_reporter(
+    music_dir: &Path,
+    report: &mut dyn FnMut(IngestEvent),
+) -> Result<Vec<TrackMeta>, IngestError> {
+    let files = discover_audio_files(music_dir, report)?;
+    report(IngestEvent::info(format!(
         "Discovered {} audio files in {}",
         files.len(),
         music_dir.display()
-    );
+    )));
 
     let tracks: Vec<_> = files
         .iter()
-        .filter_map(|file| extract_metadata(file))
+        .filter_map(|file| extract_metadata(file, report))
         .collect();
 
     let db = db_path()?;
@@ -390,7 +452,7 @@ mod tests {
         let file = directory.join("track.mp3");
         std::fs::write(&file, []).unwrap();
 
-        let error = discover_audio_files(&file).unwrap_err();
+        let error = discover_audio_files(&file, &mut |_| {}).unwrap_err();
         assert!(
             matches!(error, IngestError::Io(error) if error.kind() == std::io::ErrorKind::InvalidInput)
         );
@@ -415,7 +477,7 @@ mod tests {
         symlink(&outside_file, &linked_file).unwrap();
         symlink(&outside, &linked_directory).unwrap();
 
-        let files = discover_audio_files(&directory).unwrap();
+        let files = discover_audio_files(&directory, &mut |_| {}).unwrap();
         assert_eq!(files, vec![regular_file]);
 
         std::fs::remove_dir_all(directory).unwrap();
