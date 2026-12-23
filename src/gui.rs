@@ -441,9 +441,26 @@ fn output_path(folder: &Path, filename: &str) -> Result<PathBuf, String> {
 }
 
 pub fn run() {
-    gpui_platform::application().run(|cx| {
-        cx.open_window(WindowOptions::default(), |_, cx| cx.new(MainView::new))
-            .detach_and_log_err(cx);
+    #[cfg(all(
+        any(target_os = "linux", target_os = "freebsd"),
+        not(target_env = "ohos")
+    ))]
+    let app = gpui_platform::linux(gpui::WindowingModes::WAYLAND | gpui::WindowingModes::X11);
+
+    #[cfg(not(all(
+        any(target_os = "linux", target_os = "freebsd"),
+        not(target_env = "ohos")
+    )))]
+    let app = gpui_platform::application();
+
+    app.run(|cx| {
+        let open_task = cx.open_window(WindowOptions::default(), |_, cx| cx.new(MainView::new));
+        cx.spawn(async move |_cx| {
+            if let Err(error) = open_task.await {
+                eprintln!("Failed to open window: {error:#}");
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }

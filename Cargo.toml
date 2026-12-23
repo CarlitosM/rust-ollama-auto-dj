@@ -5,10 +5,11 @@ edition = "2024"
 
 [features]
 gui = ["dep:gpui", "dep:gpui_platform", "dep:rfd"]
+default = ["gui"]
 
 [dependencies]
 gpui = { version = "0.3.0", optional = true }
-gpui_platform = { version = "0.3.0", optional = true }
+gpui_platform = { version = "0.3.0", optional = true, features = ["x11", "wayland"] }
 hound = "3.5"
 lofty = "0.25"
 ollama-rs = { version = "0.3.7", default-features = false, features = ["rustls"] }
