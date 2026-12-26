@@ -9,10 +9,21 @@ use gpui::{
     App, Context, FocusHandle, Focusable, KeyDownEvent, Render, ScrollHandle, Window,
     WindowOptions, div, prelude::*, px, rgb,
 };
-use rust_ollama_auto_dj::pipeline::{self, PipelineEvent, PipelineOptions, ProgressLevel};
+use rust_ollama_auto_dj::{
+    classifier::TransitionType,
+    pipeline::{self, PipelineEvent, PipelineOptions, PlannedTransition, ProgressLevel},
+};
+
+const MIX_TYPE_OPTIONS: [(Option<TransitionType>, &str); 4] = [
+    (None, "Auto (Classifier)"),
+    (Some(TransitionType::LongBlend), "Long Blend"),
+    (Some(TransitionType::BassSwap), "Bass Swap"),
+    (Some(TransitionType::EchoOut), "Echo Out"),
+];
 
 enum UiMessage {
     Progress(PipelineEvent),
+    PlannedTransition(PlannedTransition),
     Finished(Result<(), String>),
 }
 
@@ -70,7 +81,10 @@ struct MainView {
     output_folder: Option<PathBuf>,
     filename: String,
     filename_focus: FocusHandle,
+    mix_type: Option<TransitionType>,
     running: bool,
+    classifier_results: Vec<PlannedTransition>,
+    results_scroll: ScrollHandle,
     logs: Vec<LogEntry>,
     logs_scroll: ScrollHandle,
 }
@@ -82,10 +96,21 @@ impl MainView {
             output_folder: None,
             filename: "mix.wav".to_owned(),
             filename_focus: cx.focus_handle(),
+            mix_type: None,
             running: false,
+            classifier_results: Vec::new(),
+            results_scroll: ScrollHandle::new(),
             logs: Vec::new(),
             logs_scroll: ScrollHandle::new(),
         }
+    }
+
+    fn set_mix_type(&mut self, mix_type: Option<TransitionType>, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        self.mix_type = mix_type;
+        cx.notify();
     }
 
     fn push_log(&mut self, entry: LogEntry) {
@@ -155,6 +180,7 @@ impl MainView {
         output_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        self.classifier_results.clear();
         self.logs.clear();
         self.push_log(LogEntry::info("Starting mix pipeline..."));
         self.running = true;
@@ -162,6 +188,7 @@ impl MainView {
         let options = PipelineOptions {
             music_folder: input_folder,
             output_path,
+            transition_type_override: self.mix_type,
         };
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
@@ -171,9 +198,15 @@ impl MainView {
                 .map_err(|error| error.to_string())
                 .and_then(|runtime| {
                     runtime
-                        .block_on(pipeline::run_pipeline(options, &mut |event| {
-                            let _ = sender.send(UiMessage::Progress(event));
-                        }))
+                        .block_on(pipeline::run_pipeline_with_transitions(
+                            options,
+                            &mut |event| {
+                                let _ = sender.send(UiMessage::Progress(event));
+                            },
+                            &mut |transition| {
+                                let _ = sender.send(UiMessage::PlannedTransition(transition));
+                            },
+                        ))
                         .map(|_| ())
                         .map_err(|error| error.to_string())
                 });
@@ -236,6 +269,10 @@ impl MainView {
                     ProgressLevel::Warning => LogEntry::warning(event.message),
                 };
                 self.push_log(entry);
+            }
+            UiMessage::PlannedTransition(transition) => {
+                self.classifier_results.push(transition);
+                self.results_scroll.scroll_to_bottom();
             }
             UiMessage::Finished(Ok(())) => {
                 self.running = false;
@@ -373,6 +410,58 @@ impl Render for MainView {
             )
             .child(
                 div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child("Mix type")
+                            .children(MIX_TYPE_OPTIONS.into_iter().enumerate().map(
+                                |(index, (option, label))| {
+                                    let selected = self.mix_type == option;
+                                    let bg = if self.running {
+                                        if selected {
+                                            rgb(0x284768)
+                                        } else {
+                                            rgb(0x282c32)
+                                        }
+                                    } else if selected {
+                                        rgb(0x2463a5)
+                                    } else {
+                                        rgb(0x343941)
+                                    };
+                                    let text = if self.running {
+                                        rgb(0x888d96)
+                                    } else {
+                                        rgb(0xe8e8e8)
+                                    };
+                                    div()
+                                        .id(("mix-type", index))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_md()
+                                        .bg(bg)
+                                        .text_color(text)
+                                        .child(label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_mix_type(option, cx);
+                                        }))
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(0x9aa0aa))
+                            .child(mix_type_hint(self.mix_type)),
+                    ),
+            )
+            .child(
+                div()
                     .id("start")
                     .px_4()
                     .py_2()
@@ -384,6 +473,66 @@ impl Render for MainView {
                     })
                     .child(if self.running { "Running..." } else { "Start" })
                     .on_click(cx.listener(Self::start)),
+            )
+            .child(div().text_size(px(16.)).child("Classifier results"))
+            .child(
+                div()
+                    .id("classifier-results")
+                    .min_h(px(72.))
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.results_scroll)
+                    .p_2()
+                    .border_1()
+                    .rounded_md()
+                    .border_color(rgb(0x555a64))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(if self.classifier_results.is_empty() {
+                        vec![
+                            div()
+                                .text_color(rgb(0x888d96))
+                                .child("No transitions classified yet.")
+                                .into_any_element(),
+                        ]
+                    } else {
+                        self.classifier_results
+                            .iter()
+                            .map(|transition| {
+                                let (applied_summary, applied_color) =
+                                    format_applied_summary(transition);
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(rgb(0x22252b))
+                                    .child(format!(
+                                        "{} -> {}",
+                                        transition.outgoing_track, transition.incoming_track
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_3()
+                                            .text_size(px(13.))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(0xc8cdd6))
+                                                    .child(format_classifier_summary(transition)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(applied_color)
+                                                    .child(applied_summary),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect()
+                    }),
             )
             .child(div().text_size(px(16.)).child("Running information"))
             .child(
@@ -406,6 +555,49 @@ impl Render for MainView {
                     ),
             )
     }
+}
+
+fn mix_type_hint(selection: Option<TransitionType>) -> &'static str {
+    match selection {
+        None => "Uses the Ollama classifier recommendation.",
+        Some(_) => "Classifier still runs and reports its recommendation for every transition.",
+    }
+}
+
+fn format_classifier_summary(transition: &PlannedTransition) -> String {
+    format!(
+        "Classifier: {} ({:.0}%)",
+        transition.classifier_type.label(),
+        transition.classifier_confidence * 100.0
+    )
+}
+
+fn format_applied_summary(transition: &PlannedTransition) -> (String, gpui::Rgba) {
+    let label = transition.applied_type.label();
+    let (status, color) = if transition.override_requested {
+        if transition.overridden() {
+            (format!("Applied: {label} (override)"), rgb(0xf2c94c))
+        } else {
+            (
+                format!("Applied: {label} (selected, matches classifier)"),
+                rgb(0x6fcf97),
+            )
+        }
+    } else {
+        (format!("Applied: {label}"), rgb(0x74a7ff))
+    };
+
+    let mut details = vec![format!(
+        "{:.1}s, {} bar(s)",
+        transition.duration_secs, transition.blend_bars
+    )];
+    if let Some(swap) = transition.bass_swap_at {
+        details.push(format!("swap @ {:.0}%", swap * 100.0));
+    }
+    if let Some(amount) = transition.echo_amount {
+        details.push(format!("effect {:.0}%", amount * 100.0));
+    }
+    (format!("{status} | {}", details.join(", ")), color)
 }
 
 fn output_path(folder: &Path, filename: &str) -> Result<PathBuf, String> {
@@ -492,5 +684,34 @@ mod tests {
         assert!(output_path(folder, ".wav").is_err());
         assert!(output_path(folder, ".mp3").is_err());
         assert!(output_path(folder, " ").is_err());
+    }
+
+    #[test]
+    fn transition_result_formatting_shows_classifier_and_override_state() {
+        let transition = PlannedTransition {
+            outgoing_track: "Track A".to_owned(),
+            incoming_track: "Track B".to_owned(),
+            classifier_type: TransitionType::LongBlend,
+            classifier_confidence: 0.9,
+            applied_type: TransitionType::BassSwap,
+            override_requested: true,
+            duration_secs: 16.0,
+            blend_bars: 8,
+            bass_swap_at: Some(0.5),
+            echo_amount: None,
+            outgoing_cue_secs: 80.0,
+            incoming_cue_secs: 0.0,
+        };
+        assert_eq!(
+            format_classifier_summary(&transition),
+            "Classifier: Long Blend (90%)"
+        );
+        let (applied, color) = format_applied_summary(&transition);
+        assert_eq!(
+            applied,
+            "Applied: Bass Swap (override) | 16.0s, 8 bar(s), swap @ 50%"
+        );
+        assert_eq!(color, rgb(0xf2c94c));
+        assert!(mix_type_hint(Some(TransitionType::BassSwap)).contains("Classifier still runs"));
     }
 }

@@ -3,7 +3,7 @@
 //! The classifier receives a planner packet and returns a validated
 //! recommendation. It does not execute audio changes or modify the playlist.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, fmt, str::FromStr, time::Duration};
 
 use ollama_rs::{
     Ollama,
@@ -75,6 +75,62 @@ pub enum TransitionType {
     EchoOut,
 }
 
+impl TransitionType {
+    pub const ALL: [Self; 3] = [Self::LongBlend, Self::BassSwap, Self::EchoOut];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LongBlend => "long_blend",
+            Self::BassSwap => "bass_swap",
+            Self::EchoOut => "echo_out",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LongBlend => "Long Blend",
+            Self::BassSwap => "Bass Swap",
+            Self::EchoOut => "Echo Out",
+        }
+    }
+}
+
+impl fmt::Display for TransitionType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl FromStr for TransitionType {
+    type Err = ClassifierError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "long_blend" => Ok(Self::LongBlend),
+            "bass_swap" => Ok(Self::BassSwap),
+            "echo_out" => Ok(Self::EchoOut),
+            other => Err(ClassifierError::InvalidDecision(format!(
+                "unknown transition type {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Optional bounded mixer controls parsed across all transition types from one response.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClassifiedControls {
+    pub blend_bars: Option<u8>,
+    pub bass_swap_position: Option<f32>,
+    pub effect_amount: Option<f32>,
+}
+
+/// Full parsed result of a single classifier call, keeping optional controls for overrides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassificationResult {
+    pub decision: TransitionDecision,
+    pub all_controls: ClassifiedControls,
+}
+
 /// Bounded mixer controls. Fields not applicable to the selected type must be `None`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,6 +178,55 @@ impl TransitionDecision {
         }
         Ok(())
     }
+
+    /// Build a validated decision for `override_type`, reusing classifier-suggested
+    /// controls when available and falling back to neutral defaults otherwise.
+    pub fn with_override(
+        &self,
+        override_type: TransitionType,
+        suggested: &ClassifiedControls,
+    ) -> Self {
+        let blend_bars = suggested
+            .blend_bars
+            .filter(|bars| (1..=16).contains(bars))
+            .unwrap_or(8);
+        let bass_swap_position = suggested
+            .bass_swap_position
+            .filter(|&value| is_unit_interval(value))
+            .unwrap_or(0.5);
+        let effect_amount = suggested
+            .effect_amount
+            .filter(|&value| is_unit_interval(value))
+            .unwrap_or(0.5);
+
+        let controls = match override_type {
+            TransitionType::LongBlend => TransitionControls {
+                blend_bars: Some(blend_bars),
+                bass_swap_position: None,
+                effect_amount: None,
+            },
+            TransitionType::BassSwap => TransitionControls {
+                blend_bars: Some(blend_bars),
+                bass_swap_position: Some(bass_swap_position),
+                effect_amount: None,
+            },
+            TransitionType::EchoOut => TransitionControls {
+                blend_bars: None,
+                bass_swap_position: None,
+                effect_amount: Some(effect_amount),
+            },
+        };
+        let confidence = if is_unit_interval(self.confidence) {
+            self.confidence
+        } else {
+            0.0
+        };
+        Self {
+            transition_type: override_type,
+            controls,
+            confidence,
+        }
+    }
 }
 
 /// Async Ollama client for transition classification.
@@ -165,6 +270,16 @@ impl OllamaClassifier {
         &self,
         packet: &ClassifierFeaturePacket,
     ) -> Result<TransitionDecision, ClassifierError> {
+        self.classify_detailed(packet)
+            .await
+            .map(|result| result.decision)
+    }
+
+    /// Ask Ollama to classify a transition and retain optional controls for all styles.
+    pub async fn classify_detailed(
+        &self,
+        packet: &ClassifierFeaturePacket,
+    ) -> Result<ClassificationResult, ClassifierError> {
         validate_packet(packet)?;
 
         let state = serde_json::to_value(packet).map_err(ClassifierError::InputSerialization)?;
@@ -175,7 +290,7 @@ impl OllamaClassifier {
             .map_err(|_| ClassifierError::Timeout(self.timeout))?
             .map_err(|error| ClassifierError::Ollama(error.to_string()))?;
 
-        decision_from_answers(&response.answers)
+        classification_from_answers(&response.answers)
     }
 }
 
@@ -339,6 +454,28 @@ fn env_setting(name: &str, default: &str) -> Result<String, ClassifierError> {
             "{name} is not valid Unicode"
         ))),
     }
+}
+
+fn classification_from_answers(
+    answers: &std::collections::BTreeMap<String, SystemOneAnswer>,
+) -> Result<ClassificationResult, ClassifierError> {
+    let decision = decision_from_answers(answers)?;
+    let all_controls = ClassifiedControls {
+        blend_bars: decision
+            .controls
+            .blend_bars
+            .or_else(|| blend_bars_answer(answers).ok()),
+        bass_swap_position: decision.controls.bass_swap_position.or_else(|| {
+            normalized_score_answer(answers, "bass_swap_position", BASS_SWAP_MAX_SCORE).ok()
+        }),
+        effect_amount: decision.controls.effect_amount.or_else(|| {
+            normalized_score_answer(answers, "effect_amount", EFFECT_AMOUNT_MAX_SCORE).ok()
+        }),
+    };
+    Ok(ClassificationResult {
+        decision,
+        all_controls,
+    })
 }
 
 fn decision_from_answers(
@@ -845,7 +982,10 @@ mod tests {
         let (_, body) = request.split_once("\r\n\r\n").unwrap();
         let payload: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(payload["model"], "tev1");
-        assert_eq!(payload["state"]["current"]["file_path"], "/music/current.flac");
+        assert_eq!(
+            payload["state"]["current"]["file_path"],
+            "/music/current.flac"
+        );
         let blend_criteria = payload["questions"]["blend_bars"]["criteria"]
             .as_object()
             .unwrap();
@@ -995,6 +1135,70 @@ mod tests {
             classifier.classify(&nan_bpm).await,
             Err(ClassifierError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn transition_type_string_and_label_helpers_round_trip() {
+        for transition_type in TransitionType::ALL {
+            assert_eq!(
+                TransitionType::from_str(transition_type.as_str()).unwrap(),
+                transition_type
+            );
+            assert_eq!(
+                TransitionType::from_str(&transition_type.as_str().to_ascii_uppercase()).unwrap(),
+                transition_type
+            );
+            assert_eq!(transition_type.to_string(), transition_type.label());
+        }
+        assert!(TransitionType::from_str("cut").is_err());
+    }
+
+    #[test]
+    fn classification_from_answers_retains_optional_controls_for_overrides() {
+        let mut answers = answers_for("long_blend");
+        let result = classification_from_answers(&answers).unwrap();
+        assert_eq!(result.decision.transition_type, TransitionType::LongBlend);
+        assert_eq!(result.all_controls.blend_bars, Some(8));
+        assert_eq!(result.all_controls.bass_swap_position, Some(0.5));
+        assert_eq!(result.all_controls.effect_amount, Some(0.75));
+
+        let bass_override = result
+            .decision
+            .with_override(TransitionType::BassSwap, &result.all_controls);
+        bass_override.validate().unwrap();
+        assert_eq!(bass_override.transition_type, TransitionType::BassSwap);
+        assert_eq!(bass_override.controls.blend_bars, Some(8));
+        assert_eq!(bass_override.controls.bass_swap_position, Some(0.5));
+        assert_eq!(bass_override.controls.effect_amount, None);
+        assert_eq!(bass_override.confidence, 0.9);
+
+        let echo_override = result
+            .decision
+            .with_override(TransitionType::EchoOut, &result.all_controls);
+        echo_override.validate().unwrap();
+        assert_eq!(echo_override.transition_type, TransitionType::EchoOut);
+        assert_eq!(echo_override.controls.blend_bars, None);
+        assert_eq!(echo_override.controls.bass_swap_position, None);
+        assert_eq!(echo_override.controls.effect_amount, Some(0.75));
+
+        // Missing or invalid unused controls still allow classification and fall back cleanly.
+        answers.remove("bass_swap_position");
+        answers.insert("effect_amount".to_owned(), score_answer(9.0));
+        let partial = classification_from_answers(&answers).unwrap();
+        assert_eq!(partial.all_controls.bass_swap_position, None);
+        assert_eq!(partial.all_controls.effect_amount, None);
+
+        let fallback_bass = partial
+            .decision
+            .with_override(TransitionType::BassSwap, &partial.all_controls);
+        fallback_bass.validate().unwrap();
+        assert_eq!(fallback_bass.controls.bass_swap_position, Some(0.5));
+
+        let fallback_echo = partial
+            .decision
+            .with_override(TransitionType::EchoOut, &partial.all_controls);
+        fallback_echo.validate().unwrap();
+        assert_eq!(fallback_echo.controls.effect_amount, Some(0.5));
     }
 
     #[tokio::test]

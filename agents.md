@@ -41,7 +41,9 @@ Music folder
   -> TrackAnalysis
   -> features::extract_features
   -> ranked next-track candidates + transition windows
-  -> Ollama TransitionDecision
+  -> Ollama ClassificationResult
+  -> optional transition-type override
+  -> classified/applied transition report
   -> deterministic MixRecipe
   -> renderer::render_sequence
   -> 44.1 kHz stereo PCM16 WAV
@@ -51,14 +53,19 @@ Music folder
 
 - `src/main.rs`
   - Parses the CLI or launches the GUI.
-  - CLI: `rust-ollama-auto-dj <music_folder> [output.wav]`
+  - CLI: `rust-ollama-auto-dj [--transition-type auto|long_blend|bass_swap|echo_out] <music_folder> [output.wav]`
+  - `--transition-type` and `--transition-type=<value>` are both accepted.
+  - `auto` leaves transition selection to Ollama; the three concrete values override Ollama's selected type for every rendered edge.
   - GUI: `rust-ollama-auto-dj --gui`
   - The GUI and GPUI dependencies are enabled by the default `gui` feature.
   - `--gui` requires the `gui` feature; otherwise the executable reports that support is disabled.
 - `src/pipeline.rs`
   - Owns orchestration and progress reporting.
   - `run_pipeline` is the primary end-to-end library API.
+  - `PipelineOptions` carries the optional `transition_type_override`.
+  - `run_pipeline_with_transitions` additionally reports each `PlannedTransition` through a callback.
   - It sorts tracks, handles the one-track case, searches valid renderable sequences, logs planned transitions, and renders the result.
+  - The sequence search keeps Ollama's original recommendation separate from the applied override decision.
 
 ### Module Responsibilities
 
@@ -67,11 +74,11 @@ Music folder
 - `analyze.rs`: performs incremental FFT-based feature extraction and estimates tempo, 3/4 or 4/4 meter, Camelot/key, energy, spectral bands, structure, and phrase-related events.
 - `features.rs`: converts raw analysis plus track tags into stable DJ descriptors such as tempo, key, vocal density, energy, phrase sections, mixability, and harmonic candidates.
 - `planner.rs`: compares track features, ranks candidates deterministically, and derives feasible outgoing/incoming phrase windows. It does not call Ollama or decode audio.
-- `classifier.rs`: sends compact `ClassifierFeaturePacket` data to Ollama and validates the returned transition decision. It supports long blend, bass swap, and echo-out decisions.
+- `classifier.rs`: sends compact `ClassifierFeaturePacket` data to Ollama and validates the returned transition decision. `TransitionType` supports long blend, bass swap, and echo-out decisions. `ClassificationResult` retains the classifier's optional blend, bass-swap, and effect controls so an override can reuse them; `TransitionDecision::with_override` applies neutral defaults when a reused value is unavailable.
 - `transition_engine.rs`: turns a classifier decision and feature packets into a typed `MixRecipe` with fade curves, EQ automation, loops, echo/filter/effect automation, cues, and bar durations.
 - `renderer.rs`: validates and executes the ordered mix recipes. It decodes sources, tempo-matches tracks, performs WSOLA/linear retiming where required, applies fades/EQ/effects, and writes the output.
 - `export.rs`: centralizes `.wav` path resolution and guarded, non-destructive output writes.
-- `gui.rs`: provides GPUI folder selection and filename controls, runs the pipeline in a worker thread, and polls progress for the UI.
+- `gui.rs`: provides GPUI folder selection and filename controls, allows auto/Long Blend/Bass Swap/Echo Out selection, runs the pipeline in a worker thread, and polls progress and per-edge classifier results for the UI.
 
 ## Key External State and Configuration
 
@@ -93,9 +100,10 @@ cargo build
 cargo test
 cargo fmt -- --check
 cargo clippy --all-targets --all-features -- -D warnings
-cargo run -- <music_folder> [output.wav]
+cargo run -- [--transition-type auto|long_blend|bass_swap|echo_out] <music_folder> [output.wav]
+cargo run -- --transition-type=bass_swap <music_folder> [output.wav]
 cargo run -- --gui
-cargo run --no-default-features -- <music_folder> [output.wav]
+cargo run --no-default-features -- [--transition-type auto|long_blend|bass_swap|echo_out] <music_folder> [output.wav]
 ```
 
 The GUI feature is default. To verify CLI builds without GPUI dependencies, use `--no-default-features`.
@@ -116,7 +124,7 @@ cargo test classifier::
 cargo test renderer::
 ```
 
-The baseline suite currently passes 90 primary module tests plus 2 GUI tests.
+The baseline suite currently passes 94 library/binary tests plus 3 GUI tests.
 
 ## Change Guidance
 
@@ -129,13 +137,15 @@ The baseline suite currently passes 90 primary module tests plus 2 GUI tests.
 - Keep Ollama integration and response validation in `classifier.rs`.
 - Add deterministic mix automation in `transition_engine.rs`; keep audio sample manipulation in `renderer.rs`.
 - Keep CLI orchestration in `pipeline.rs` and executable setup in `main.rs`.
-- Keep GPUI view state and worker polling in `gui.rs`.
+- Keep Ollama recommendation data and applied override decisions distinguishable in `pipeline.rs`.
+- Keep GPUI view state, mix-type selection, and worker-result polling in `gui.rs`.
 
 ### Preserve Interfaces
 
 - `src/lib.rs` is the public module map. Add new modules there when they must be usable outside the binary crate.
 - Preserve progress callback behavior and typed error variants unless the task explicitly changes public behavior.
-- Public `TrackMeta`, `TrackAnalysis`, `TrackFeatures`, `MixRecipe`, `PipelineOptions`, and `RenderSummary` structures are cross-module contracts; update downstream validation and tests when fields change.
+- Public `TrackMeta`, `TrackAnalysis`, `TrackFeatures`, `MixRecipe`, `PipelineOptions`, `PlannedTransition`, `ClassificationResult`, and `RenderSummary` structures are cross-module contracts; update downstream validation and tests when fields change.
+- Overrides are presentation and recipe decisions, not sequence-search decisions. Preserve the original Ollama decision in `PlannedEdge.classifier_decision` and `PlannedTransition.classifier_type`.
 - Preserve no-overwrite output behavior unless an explicit `RenderOptions.overwrite` or CLI behavior change is requested.
 
 ### Validation Workflow
